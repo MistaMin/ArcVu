@@ -14,6 +14,12 @@ Three faces share the same meters: **Arc**, **Horizontal** and **Vertical**, eac
 |---|---|
 | ![Horizontal face](docs/images/arcvu-modern-horizontal.png) | ![Vertical face](docs/images/arcvu-modern-vertical.png) |
 
+## Version 1.0.1
+
+- Fixes for rare crashes and glitches, and saved settings that carry a version number.
+- Lit keys and jewel lamps in the interface.
+- First Windows and Linux downloads. macOS 15 or later is now stated correctly.
+
 ## New in 1.0
 
 - **Loudness panel.** Momentary, short-term, a sliding window you choose (10 s by default), integrated, loudness range and true peak, measured to ITU-R BS.1770-5 and checked against the EBU Tech 3341 and 3342 test signals. Choose any target and true-peak ceiling, the EBU +9 or +18 scale, and LUFS or LU.
@@ -30,12 +36,14 @@ See the [changelog](CHANGELOG.md).
 
 ## Download
 
-ArcVu **1.0.0** is a pre-release for testing. Windows and Linux packages are not built yet.
+ArcVu **1.0.1**.
 
-- **macOS 11 or later (Apple Silicon and Intel):** [ArcVu-1.0.0-macos.dmg](https://github.com/MistaMin/ArcVu/releases/download/v1.0.0/ArcVu-1.0.0-macos.dmg) · [ArcVu-1.0.0-macos.pkg](https://github.com/MistaMin/ArcVu/releases/download/v1.0.0/ArcVu-1.0.0-macos.pkg) · [bundles zip](https://github.com/MistaMin/ArcVu/releases/download/v1.0.0/ArcVu-1.0.0-macos-bundles.zip) ([SHA-256](https://github.com/MistaMin/ArcVu/releases/download/v1.0.0/ArcVu-1.0.0-macos.sha256)). Signed and notarised. The installer offers **VST3, Audio Unit, CLAP, LV2, AAX** and the **Standalone** app.
-- **User manual (PDF):** [ArcVu-User-Manual.pdf](https://github.com/MistaMin/ArcVu/releases/download/v1.0.0/ArcVu-User-Manual.pdf).
+- **macOS 15 or later (Apple Silicon and Intel):** [ArcVu-1.0.1-macos.pkg](https://github.com/MistaMin/ArcVu/releases/download/v1.0.1/ArcVu-1.0.1-macos.pkg) · [ArcVu-1.0.1-macos.dmg](https://github.com/MistaMin/ArcVu/releases/download/v1.0.1/ArcVu-1.0.1-macos.dmg) ([SHA-256](https://github.com/MistaMin/ArcVu/releases/download/v1.0.1/ArcVu-1.0.1-macos.sha256)). Signed and notarised. The installer puts in **VST3, Audio Unit, CLAP, LV2** and **AAX**.
+- **Windows 10 or later (x64):** [ArcVu-1.0.1-windows-x64-setup.exe](https://github.com/MistaMin/ArcVu/releases/download/v1.0.1/ArcVu-1.0.1-windows-x64-setup.exe) ([SHA-256](https://github.com/MistaMin/ArcVu/releases/download/v1.0.1/ArcVu-1.0.1-windows-x64-setup.exe.sha256)). **VST3, CLAP** and **LV2**. The installer is not code signed.
+- **Linux (x86_64, built on Ubuntu 22.04):** [ArcVu-1.0.1-linux-x86_64.tar.gz](https://github.com/MistaMin/ArcVu/releases/download/v1.0.1/ArcVu-1.0.1-linux-x86_64.tar.gz) ([SHA-256](https://github.com/MistaMin/ArcVu/releases/download/v1.0.1/ArcVu-1.0.1-linux-x86_64.tar.gz.sha256)). **VST3, CLAP** and **LV2**.
+- **User manual (PDF):** [ArcVu-User-Manual.pdf](https://github.com/MistaMin/ArcVu/releases/download/v1.0.1/ArcVu-User-Manual.pdf).
 
-See the [release page](https://github.com/MistaMin/ArcVu/releases/tag/v1.0.0) for the notes and known limits.
+Not yet tested: the Windows and Linux builds in any host, and the AAX in Pro Tools. See the [release page](https://github.com/MistaMin/ArcVu/releases/tag/v1.0.1) for the notes and known limits.
 
 ## Quick start
 

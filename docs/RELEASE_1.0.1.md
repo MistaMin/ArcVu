@@ -25,7 +25,8 @@ A fix and polish release of the digital analogue meter by OpenGrid. It has been 
 
 ## Checks it passed
 
-Rust unit tests (74), the offscreen editor audit (983 checks, 0 failures), the state, real-time, key and detector test modes, `auval` for the Audio Unit, and the REAPER host suite for CLAP (all 9 checks), all on macOS. The Windows and Linux builds ran the Rust unit tests and the state, real-time and key test modes on hosted build machines.
+- The published files: the Rust unit tests (74) and the state, real-time and key test modes on macOS, Windows and Linux.
+- The 1.0.1 code on macOS, on the 17 November build, before the changes to the minimum macOS version and the packaging: the offscreen editor audit (983 checks, 0 failures), the detector test modes, `auval` for the Audio Unit, and the REAPER host suite for CLAP (all 9 checks).
 
 ## Known limits
 
