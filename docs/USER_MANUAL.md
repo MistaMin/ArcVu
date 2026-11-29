@@ -17,7 +17,7 @@ ArcVu is a digital analogue meter by OpenGrid. It shows the level of your signal
 
 ## Installing
 
-ArcVu comes as VST3, Audio Unit, CLAP, LV2 and AAX plug-ins and a Standalone application (macOS), and as VST3, CLAP, LV2 and Standalone for Windows and Linux. The macOS installer puts the plug-ins in the system plug-in folders. In Pro Tools, ArcVu is an AAX plug-in signed for Pro Tools. The plug-in appears as **ArcVu** by **OpenGrid** in the Dynamics/Analyzer group of your host.
+ArcVu comes as VST3, Audio Unit, CLAP, LV2 and AAX plug-ins for macOS, and as VST3, CLAP, LV2 and Standalone for Windows and Linux. The macOS installer puts the plug-ins in the system plug-in folders. In Pro Tools, ArcVu is an AAX plug-in signed for Pro Tools. The plug-in appears as **ArcVu** by **OpenGrid** in the Dynamics/Analyzer group of your host.
 
 ## The interface
 

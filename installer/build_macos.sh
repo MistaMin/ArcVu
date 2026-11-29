@@ -50,6 +50,13 @@ for f in VST3/ArcVu.vst3 AU/ArcVu.component CLAP/ArcVu.clap LV2/ArcVu.lv2; do
 done
 AAX=0; [ -d "$ART/AAX/ArcVu.aaxplugin" ] && AAX=1
 
+# Every shipped slice must run on macOS 11.0, as the release notes and manifest say.
+for b in VST3/ArcVu.vst3/Contents/MacOS/ArcVu AU/ArcVu.component/Contents/MacOS/ArcVu CLAP/ArcVu.clap/Contents/MacOS/ArcVu \
+         LV2/ArcVu.lv2/libArcVu.so $([ "$AAX" = 1 ] && echo AAX/ArcVu.aaxplugin/Contents/MacOS/ArcVu); do
+  mins=$(otool -arch all -l "$ART/$b" | awk '$1=="minos"{print $2}' | tr '\n' ' ')
+  [ "$mins" = "11.0 11.0 " ] || { echo "$b: minimum macOS is '$mins', expected 11.0 on both slices" >&2; exit 1; }
+done
+
 if [ "${SIGN:-0}" = "1" ]; then
   echo "==> Sign bundles (Developer ID, hardened runtime, timestamp)"
   for b in "$ART/VST3/ArcVu.vst3" "$ART/AU/ArcVu.component" "$ART/CLAP/ArcVu.clap"; do

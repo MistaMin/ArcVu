@@ -7,7 +7,7 @@ CLAP `com.opengrid.arcvu`.
 
 | Platform | Formats | Package |
 |---|---|---|
-| macOS 11+ (arm64 + x86_64) | VST3, AU, CLAP, LV2, AAX, Standalone | signed and notarised `.pkg`, `.dmg`, bundles `.zip` |
+| macOS 11+ (arm64 + x86_64) | VST3, AU, CLAP, LV2, AAX | signed and notarised `.pkg`, `.dmg` |
 | Windows 10+ x64 | VST3, CLAP, LV2, Standalone | `.zip` (built by GitHub Actions) |
 | Linux x86_64 | VST3, CLAP, LV2, Standalone | `.tar.gz` (built by GitHub Actions) |
 
