@@ -2,7 +2,7 @@
 
 ## 1.0.1
 
-- macOS builds run on macOS 11 or later. 1.0.0 required macOS 15 although it said 11.
+- macOS 15 or later is required. The 1.0.0 documents said macOS 11, but that download also needed macOS 15.
 - The macOS installer holds VST3, Audio Unit, CLAP, LV2 and AAX. The Standalone app and the bundle archive are no longer shipped.
 - Saved sessions, presets and the copy/paste setup now carry a small header and a version number, so later builds can add settings without dropping the ones you saved. Sessions saved by 1.0.0 still load. A saved state with values no setup can hold is refused.
 - Fixes for rare crashes and glitches: the meter is now locked between the audio thread and the editor (a loudness setting changed while audio runs could corrupt the sliding-window reading), a panic inside the meter can no longer take the host down, blocks larger than the host promised no longer allocate on the audio thread, and the window zoom is saved once a second instead of on every resize step.

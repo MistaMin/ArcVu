@@ -50,11 +50,11 @@ for f in VST3/ArcVu.vst3 AU/ArcVu.component CLAP/ArcVu.clap LV2/ArcVu.lv2; do
 done
 AAX=0; [ -d "$ART/AAX/ArcVu.aaxplugin" ] && AAX=1
 
-# Every shipped slice must run on macOS 11.0, as the release notes and manifest say.
+# Every shipped slice must run on macOS 15.0, as the release notes and manifest say.
 for b in VST3/ArcVu.vst3/Contents/MacOS/ArcVu AU/ArcVu.component/Contents/MacOS/ArcVu CLAP/ArcVu.clap/Contents/MacOS/ArcVu \
          LV2/ArcVu.lv2/libArcVu.so $([ "$AAX" = 1 ] && echo AAX/ArcVu.aaxplugin/Contents/MacOS/ArcVu); do
   mins=$(otool -arch all -l "$ART/$b" | awk '$1=="minos"{print $2}' | tr '\n' ' ')
-  [ "$mins" = "11.0 11.0 " ] || { echo "$b: minimum macOS is '$mins', expected 11.0 on both slices" >&2; exit 1; }
+  [ "$mins" = "15.0 15.0 " ] || { echo "$b: minimum macOS is '$mins', expected 15.0 on both slices" >&2; exit 1; }
 done
 
 if [ "${SIGN:-0}" = "1" ]; then
@@ -127,6 +127,7 @@ cat > "$STAGE/distribution.xml" <<DIST
     <conclusion file="conclusion.html" mime-type="text/html"/>
     <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
     <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <volume-check><allowed-os-versions><os-version min="15.0"/></allowed-os-versions></volume-check>
     <choices-outline><line choice="default"><line choice="$PKG_ID.pkg"/></line></choices-outline>
     <choice id="default"/>
     <choice id="$PKG_ID.pkg" visible="false"><pkg-ref id="$PKG_ID.pkg"/></choice>

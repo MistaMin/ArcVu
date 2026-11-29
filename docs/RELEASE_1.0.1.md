@@ -4,7 +4,7 @@ A fix and polish release of the digital analogue meter by OpenGrid. It has been 
 
 ## What changed
 
-- Runs on macOS 11 or later. The 1.0.0 download only ran on macOS 15 or later, although it said macOS 11.
+- Requires macOS 15 or later. The 1.0.0 notes said macOS 11, but that download also needed macOS 15.
 - The macOS installer holds the plug-ins only. The Standalone app and the bundle archive are no longer part of the download.
 - Saved sessions, presets and the copy/paste setup now carry a version number, so later builds can add settings without dropping the ones you saved. Sessions saved by 1.0.0 still load. Sessions saved by 1.0.1 do not restore their ArcVu settings in 1.0.0.
 - Fewer rare crashes and glitches: the meter is locked between the audio thread and the editor, a fault inside the meter can no longer take the host down, large host blocks no longer allocate on the audio thread, and the window zoom is saved once a second instead of on every resize step.
@@ -13,7 +13,7 @@ A fix and polish release of the digital analogue meter by OpenGrid. It has been 
 
 ## Formats and requirements
 
-macOS 11 or later, Apple Silicon and Intel: VST3, Audio Unit, CLAP, LV2 and AAX. Windows and Linux packages are not part of this release.
+macOS 15 or later, Apple Silicon and Intel: VST3, Audio Unit, CLAP, LV2 and AAX. Windows and Linux packages are not part of this release.
 
 ## Install
 

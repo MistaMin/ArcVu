@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 # Before project(): afterwards the cache entry already exists (empty) and the build targets the SDK's own macOS.
-set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
+set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS version")
 project(ArcVu VERSION 1.0.1)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
