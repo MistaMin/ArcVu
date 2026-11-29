@@ -11,7 +11,9 @@ The Audio Unit SDK notices are included on macOS only. The AAX SDK is an externa
 dependency under the Avid AAX Developer Agreement; official AAX binaries are digitally signed with
 PACE Eden and distributed as freeware (docs/RELEASE.md).
 """
+import json
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -43,7 +45,11 @@ def main():
     put(root / "LICENSE", "ArcVu/LICENSE")
     put(root / "THIRD_PARTY_LICENSES.md", "ArcVu/THIRD_PARTY_LICENSES.md")
     put(root / "BINARY_LICENSE.txt", "ArcVu/BINARY_LICENSE.txt")
-    put(root / "../instruments/GoodLookinDri/LICENSE", "GoodLookinDri/LICENSE")
+    # The pinned git dependency: take the licence from the exact checkout cargo builds.
+    meta = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1",
+                                               "--manifest-path", str(root / "dsp/Cargo.toml")]))
+    dri = next(Path(p["manifest_path"]).parent for p in meta["packages"] if p["name"] == "goodlookindri")
+    put(dri / "LICENSE", "GoodLookinDri/LICENSE")
     put(juce / "LICENSE.md", "JUCE/LICENSE.md")
     put(clap / "LICENSE.md", "CLAP/clap-juce-extensions-LICENSE.md")
     put(clap / "clap-libs/clap/LICENSE", "CLAP/clap-LICENSE")

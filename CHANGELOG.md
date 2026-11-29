@@ -2,6 +2,7 @@
 
 ## 1.0.1
 
+- First Windows (x64 installer) and Linux (x86_64 tarball) downloads: VST3, CLAP and LV2.
 - macOS 15 or later is required. The 1.0.0 documents said macOS 11, but that download also needed macOS 15.
 - The macOS installer holds VST3, Audio Unit, CLAP, LV2 and AAX. The Standalone app and the bundle archive are no longer shipped.
 - Saved sessions, presets and the copy/paste setup now carry a small header and a version number, so later builds can add settings without dropping the ones you saved. Sessions saved by 1.0.0 still load. A saved state with values no setup can hold is refused.

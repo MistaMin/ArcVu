@@ -13,22 +13,28 @@ A fix and polish release of the digital analogue meter by OpenGrid. It has been 
 
 ## Formats and requirements
 
-macOS 15 or later, Apple Silicon and Intel: VST3, Audio Unit, CLAP, LV2 and AAX. Windows and Linux packages are not part of this release.
+- macOS 15 or later, Apple Silicon and Intel: VST3, Audio Unit, CLAP, LV2 and AAX.
+- Windows 10 or later, x64: VST3, CLAP and LV2. The installer is not code signed, so Windows shows a warning before it runs. The Microsoft Visual C++ 2015-2022 runtime is required.
+- Linux x86_64, built on Ubuntu 22.04: VST3, CLAP and LV2.
 
 ## Install
 
-Open the `.pkg` (or the DMG that holds it) and choose the formats you want.
+- macOS: open the `.pkg` (or the DMG that holds it). It installs all the plug-in formats.
+- Windows: run the `-setup.exe`.
+- Linux: unpack the `.tar.gz` and follow `usr/share/doc/arcvu/INSTALL.txt`.
 
 ## Checks it passed
 
-Rust unit tests (74), the offscreen editor audit (983 checks, 0 failures), the state, real-time, key and detector test modes, `auval` for the Audio Unit, and the REAPER host suite for CLAP (all 9 checks).
+Rust unit tests (74), the offscreen editor audit (983 checks, 0 failures), the state, real-time, key and detector test modes, `auval` for the Audio Unit, and the REAPER host suite for CLAP (all 9 checks), all on macOS. The Windows and Linux builds ran the Rust unit tests and the state, real-time and key test modes on hosted build machines.
 
 ## Known limits
 
 - In the REAPER host suite, VST3, Audio Unit and LV2 fail the "state survives save and reopen" check. The signed 1.0.0 release fails the VST3 check the same way in the same REAPER, and the same code passes in CLAP and in a headless round trip, so it is a host-side difference that has not been explained. The Audio Unit and LV2 results match what 1.0.0 showed in October.
 - AAX is signed with PACE but has not been verified in Pro Tools. Studio One and Logic were not tested.
 - `pluginval` and `clap-validator` were not run.
+- The Windows and Linux builds have not been loaded in any host.
+- The macOS 15 minimum is declared by the binaries; testing was done on macOS 15.
 
 ## Files
 
-`ArcVu-1.0.1-macos.pkg`, `ArcVu-1.0.1-macos.dmg`, `ArcVu-1.0.1-macos.sha256`, `ArcVu-User-Manual.pdf`, `opengrid-manifest.json`.
+`ArcVu-1.0.1-macos.pkg`, `ArcVu-1.0.1-macos.dmg`, `ArcVu-1.0.1-macos.sha256`, `ArcVu-1.0.1-windows-x64-setup.exe`, `ArcVu-1.0.1-linux-x86_64.tar.gz` (each with its `.sha256`), `ArcVu-User-Manual.pdf`, `opengrid-manifest.json`.

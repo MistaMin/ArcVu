@@ -8,8 +8,8 @@ CLAP `com.opengrid.arcvu`.
 | Platform | Formats | Package |
 |---|---|---|
 | macOS 15+ (arm64 + x86_64) | VST3, AU, CLAP, LV2, AAX | signed and notarised `.pkg`, `.dmg` |
-| Windows 10+ x64 | VST3, CLAP, LV2, Standalone | `.zip` (built by GitHub Actions) |
-| Linux x86_64 | VST3, CLAP, LV2, Standalone | `.tar.gz` (built by GitHub Actions) |
+| Windows 10+ x64 | VST3, CLAP, LV2 | installer `.exe`, unsigned (built by GitHub Actions) |
+| Linux x86_64 | VST3, CLAP, LV2 | `.tar.gz` (built by GitHub Actions) |
 
 ## Order of work
 
@@ -39,14 +39,14 @@ before the release is published.
 
 ## Windows and Linux (GitHub Actions)
 
-`.github/workflows/build.yml` builds both on every push and on tags `v*`, and attaches the archives to the release. The job checks out
+`.github/workflows/build.yml` builds both on every push to `main`. Download the files from the run for the release commit. The job checks out
 JUCE (public `MistaMin/JUCE`, pinned commit) beside the ArcVu checkout. GoodLookin DRI (public `MistaMin/GoodLookinDri`) is a git
 dependency in `dsp/Cargo.toml`, pinned by `rev` and by `Cargo.lock`, so cargo fetches it and no token is needed. The JUCE commit is in the
 workflow's `env`; update it and the DRI `rev` when the dependencies change.
 
 ## Publishing
 
-Tag `v<version>`, push the tag, check that the Windows and Linux assets appear, upload the macOS files from `dist`, and compare
+Tag `v<version>`, create the release with the macOS files from `dist` and the Windows and Linux files from the run, and compare
 every SHA-256 with the file on the release page. State in the notes which hosts and platforms were tested and which were not.
 The ArcVu repository is public, so a release on it is visible to everyone as soon as it is published.
 

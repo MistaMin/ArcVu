@@ -28,7 +28,7 @@ PKG_ID=com.opengrid.arcvu
 export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
 
 echo "==> ArcVu $VERSION: configure and build (universal)"
-cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DARCVU_UNIVERSAL=ON -DARCVU_BUILD_QA=ON
+cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DARCVU_UNIVERSAL=ON -DARCVU_BUILD_QA=ON ${JUCE_DIR:+-DJUCE_DIR="$JUCE_DIR"}
 cmake --build "$BUILD" --config Release
 
 echo "==> Tests"

@@ -51,7 +51,7 @@ See the [release page](https://github.com/MistaMin/ArcVu/releases/tag/v1.0.0) fo
 - **Digital PEAK and HOLD readout**, held for a time you choose, and a glowing phase correlation line.
 - **Loudness panel and bounce log**, described above.
 - **Tools** for monitoring: trims, polarity and mute, mid/side, monitor selection, high-pass and low-pass, a mono maker and a dynamic filter.
-- **Formats.** VST3, Audio Unit, CLAP, LV2, AAX (macOS) and Standalone on macOS; VST3, CLAP, LV2 and Standalone on Windows and Linux.
+- **Formats.** VST3, Audio Unit, CLAP, LV2, AAX on macOS; VST3, CLAP and LV2 on Windows and Linux.
 
 ## User guide
 
