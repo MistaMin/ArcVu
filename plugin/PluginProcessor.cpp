@@ -428,7 +428,7 @@ void ArcVuProcessor::loadGlobalSettings() {
         else if (key == "loud_scale") loud.scale = juce::jlimit(0, 1, value.getIntValue());
         else if (key == "loud_unit") loud.unit = juce::jlimit(0, 1, value.getIntValue());
         else if (key == "loud_window") loud.window = juce::jlimit(1.0f, 30.0f, value.getFloatValue());
-        else if (key == "zoom") zoomValue = juce::jlimit(0.4f, 4.0f, value.getFloatValue());
+        else if (key == "zoom") zoomValue = juce::jlimit(0.5f, 4.0f, value.getFloatValue());
     }
     arcvu_set_loudness(meter, &loud);
     noteSetup();
@@ -487,7 +487,7 @@ void ArcVuProcessor::stepPreset(int delta) {
 
 void ArcVuProcessor::setZoom(float zoom) {
     if (std::abs(zoom - zoomValue.load()) < 0.005f) return;
-    zoomValue = juce::jlimit(0.4f, 4.0f, zoom);
+    zoomValue = juce::jlimit(0.5f, 4.0f, zoom);  // 50% is the smallest Window size; smaller drags make the peak and hold text unreadable
     zoomDirty = true;  // written by the 1 s timer: a window drag changes the zoom many times a second
 }
 
