@@ -11,9 +11,11 @@
 
 use std::os::raw::{c_float, c_int};
 
+mod ballistics;
 mod extra;
 pub mod loudness;
 mod loudness_panel;
+mod tools;
 
 use goodlookindri::color::Color;
 use goodlookindri::scene::{Point, Rect, Scene};
@@ -145,7 +147,12 @@ pub struct Meter {
     configured_weight_sr: f32,
     bypass_hidden: bool,
     scratch: Vec<f32>,
+    /// Left and right of each frame, from load to store in process_io.
+    work: Vec<[f32; 2]>,
     channels: [Channel; MAX_CHANNELS],
+    /// Last block coefficients with the input bits they were made from (tool_coeffs, meter_coeffs).
+    tool_cache: Option<([u32; 9], tools::ToolCoeffs)>,
+    meter_cache: Option<([u32; 12], ballistics::MeterCoeffs)>,
 }
 
 impl Meter {
@@ -236,7 +243,10 @@ impl Meter {
             configured_weight_sr: 0.0,
             bypass_hidden: false,
             scratch: Vec::with_capacity(MAX_SLICE_FRAMES * 2),
+            work: Vec::with_capacity(MAX_SLICE_FRAMES),
             channels: [Channel::silent(); MAX_CHANNELS],
+            tool_cache: None,
+            meter_cache: None,
         };
         meter.set_sample_rate(sample_rate);
         meter
@@ -369,100 +379,17 @@ impl Meter {
     pub fn process(&mut self, interleaved: &[f32], channels: usize) {
         let channels = channels.clamp(1, MAX_CHANNELS);
         let frames = interleaved.len() / channels;
-        let dt = 1.0 / self.sample_rate;
-        let release_seconds = if self.peak_mode == PeakMode::Follow { FOLLOW_RELEASE_SECONDS } else { PEAK_RELEASE_SECONDS };
-        let release = (-dt / release_seconds).exp();
-        let configured_hold = if self.peak_hold_s < 0.0 { f32::MAX } else { self.peak_hold_s.max(0.0) };
-        let hold_for = match self.peak_mode {
-            PeakMode::Follow => 0.0,
-            PeakMode::Auto => configured_hold,
-            PeakMode::Hold => f32::MAX,
-        };
-        let (wn, zeta, fall_wn) = match self.vu_model {
-            // Models 1 and 2 must also meet IEC 268-17 at their defaults. Model 1 is the standard response.
-            1 => (WN, ZETA, WN),
-            2 => {
-                // Overshoot setting 1.0 gives the standard damping; higher settings overshoot more.
-                let wn = 300.0 / self.rise_ms * WN;
-                let fall_wn = 300.0 / self.fall_ms * WN;
-                let zeta = (ZETA + 0.15 * (1.0 - self.overshoot)).clamp(0.45, 0.95);
-                (wn, zeta, fall_wn)
-            }
-            _ => (WN, ZETA, WN),
-        };
-        let rms_a = 1.0 - (-1.0 / (self.rms_ms * 0.001 * self.sample_rate)).exp();
-        let (ppm_atk, ppm_rel) = ppm_coeff(self.kind, self.sample_rate);
-        // EBU (8): three amplitude stages (2.18 ms, 0.44 ms, 0.12 ms) fitted to Tech 3205 Table 2 and the 10 +/-2 ms integration time on the rectified signal.
-        // Each stage releases 24 dB in 2.8 s (ITU-R BS.645-2 Table 1).
-        let ebu_c1 = 1.0 - (-1.0 / (2.1834e-3 * self.sample_rate)).exp();
-        let ebu_c2 = 1.0 - (-1.0 / (0.4374e-3 * self.sample_rate)).exp();
-        let ebu_c3 = 1.0 - (-1.0 / (0.1167e-3 * self.sample_rate)).exp();
-        let ebu_release = 10f32.powf(-24.0 / 2.8 / 20.0 / self.sample_rate);
-        let ebu_slow_c = 1.0 - (-1.0 / (1.15 * self.sample_rate)).exp();
-        let clip_lin = 10f32.powf(self.clip_db / 20.0);
-        for frame in 0..frames {
-            for ch in 0..channels {
-                let sample = interleaved[frame * channels + ch];
-                let rectified = sample.abs() * SINE_TO_RMS;
-                let state = &mut self.channels[ch];
-                let wn_now = if rectified < state.x { fall_wn } else { wn };
-                let accel = wn_now * wn_now * (rectified - state.x) - (2.0 * zeta * wn_now) * state.v;
-                state.v += accel * dt;
-                state.x = (state.x + state.v * dt).max(1.0e-9);
-
-                let mag = sample.abs().max(1.0e-9);
-                if mag >= state.peak {
-                    state.peak = mag;
-                    state.hold = hold_for;
-                } else if state.hold > 0.0 {
-                    state.hold = (state.hold - dt).max(0.0);
-                } else if self.peak_mode != PeakMode::Hold {
-                    state.peak = (state.peak * release).max(mag);
-                }
-                if mag >= state.numeric_peak {
-                    state.numeric_peak = mag;
-                    state.numeric_peak_hold_t = if self.value_hold_s < 0.0 { 1.0e9 } else { self.value_hold_s.max(0.0) };
-                } else if state.numeric_peak_hold_t > 0.0 {
-                    state.numeric_peak_hold_t = (state.numeric_peak_hold_t - dt).max(0.0);
-                } else {
-                    state.numeric_peak = mag;
-                }
-                if mag > 1.0 {
-                    state.over_run += 1;
-                    if state.over_run == 3 { self.overs = self.overs.saturating_add(1); }
-                } else {
-                    state.over_run = 0;
-                }
-                state.rms += rms_a * (sample * sample - state.rms);
-                state.rms = state.rms.max(1.0e-16);
-                if self.kind == 8 {
-                    // EBU type IIb: two power stages (9.0 ms, then 0.4 ms) fitted to Tech 3205 Table 2.
-                    let level = sample.abs();
-                    if level > state.ppm_slow { state.ppm_slow += ebu_c1 * (level - state.ppm_slow); } else { state.ppm_slow *= ebu_release; }
-                    if state.ppm_slow > state.ppm_fast { state.ppm_fast += ebu_c2 * (state.ppm_slow - state.ppm_fast); } else { state.ppm_fast *= ebu_release; }
-                    if state.ppm_fast > state.ppm_third { state.ppm_third += ebu_c3 * (state.ppm_fast - state.ppm_third); } else { state.ppm_third *= ebu_release; }
-                    state.ppm = state.ppm_third.max(1.0e-9);
-                    // Slow mode (Tech 3205-E Fig. 2): one-pole of 1.15 s on the amplitude, read only when slow_mode is set.
-                    state.ppm_slow_out += ebu_slow_c * (state.ppm - state.ppm_slow_out);
-                } else {
-                    let coeff = if mag > state.ppm { ppm_atk } else { ppm_rel };
-                    state.ppm += coeff * (mag - state.ppm);
-                    state.ppm = state.ppm.max(1.0e-9);
-                }
-                let clip_hold = if self.clip_hold_s < 0.0 { 1.0e9 } else { self.clip_hold_s.max(0.05) };
-                if mag >= clip_lin { state.clip_t = clip_hold; }
-                else { state.clip_t = (state.clip_t - dt).max(0.0); }
-            }
-        }
+        let c = self.meter_coeffs(channels);
+        self.ballistics(interleaved, channels, &c);
         let held = [self.reading(0), self.reading(1)];
-        for ch in 0..channels {
+        for ch in 0..c.channels {
             let db = held[ch];
             let state = &mut self.channels[ch];
             if db >= state.meter_hold {
                 state.meter_hold = db;
                 state.meter_hold_t = if self.value_hold_s < 0.0 { 1.0e9 } else { self.value_hold_s.max(0.0) };
             } else if state.meter_hold_t > 0.0 {
-                state.meter_hold_t -= dt * frames as f32;
+                state.meter_hold_t -= c.dt * frames as f32;
             } else {
                 state.meter_hold = db;
             }
@@ -473,17 +400,17 @@ impl Meter {
         let state = &self.channels[channel.min(MAX_CHANNELS - 1)];
         let align_peak = 10f32.powf(self.reference_db / 20.0);
         let align_rms = align_peak * std::f32::consts::FRAC_1_SQRT_2;
-        let rms_db = 10.0 * state.rms.log10() + if self.aes17 { 3.0103 } else { 0.0 };
-        let rms_reading = match self.kind {
-            // Plain RMS is an absolute level in dBFS (with AES-17 a 0 dBFS sine reads 0), like the reference meter; the K scales are relative.
-            1 => rms_db,
-            2 => rms_db - (-12.0),
-            3 => rms_db - (-14.0),
-            4 => rms_db - (-20.0),
-            _ => rms_db - self.reference_db,
-        };
         match self.kind {
-            1..=4 if !self.analog_rms => rms_reading,
+            // Plain RMS is an absolute level in dBFS (with AES-17 a 0 dBFS sine reads 0), like the reference meter; the K scales are relative.
+            1..=4 if !self.analog_rms => {
+                let rms_db = 10.0 * state.rms.log10() + if self.aes17 { 3.0103 } else { 0.0 };
+                match self.kind {
+                    1 => rms_db,
+                    2 => rms_db - (-12.0),
+                    3 => rms_db - (-14.0),
+                    _ => rms_db - (-20.0),
+                }
+            }
             1..=4 => 20.0 * (state.x / align_rms).log10() + match self.kind {
                 1 => self.reference_db + if self.aes17 { 0.0 } else { -3.0103 },
                 2 => 12.0 + self.reference_db,
@@ -499,122 +426,18 @@ impl Meter {
 
     pub fn process_io(&mut self, interleaved: &mut [f32], channels: usize) {
         let channels = channels.clamp(1, MAX_CHANNELS);
-        let frames = interleaved.len() / channels;
-        let sr = self.sample_rate;
-        let gl = db_lin(self.trim[0]);
-        let gr = db_lin(self.trim[1]);
-        let gm = db_lin(self.trim[2]);
-        let gs = db_lin(self.trim[3]);
-        let hp_c = one_pole_coeff(self.hpf_hz, sr);
-        let lp_c = one_pole_coeff(self.lpf_hz, sr);
-        let mono_c = one_pole_coeff(self.mono_hz, sr);
-        let dyn_c = one_pole_coeff(self.dyn_hz, sr);
-        // Band-pass edges: narrow uses two poles at /1.5 and x1.5, wide uses one pole at /4 and x4.
-        let bpf_narrow = (one_pole_coeff(self.dyn_hz / 1.5, sr), one_pole_coeff(self.dyn_hz * 1.5, sr));
-        let bpf_wide = (one_pole_coeff(self.dyn_hz / 4.0, sr), one_pole_coeff(self.dyn_hz * 4.0, sr));
         let run_fx = !(self.meters_only && self.bypass_hidden);
-        self.scratch.clear();
-        for frame in 0..frames {
-            self.loud.process(interleaved[frame * channels], if channels > 1 { interleaved[frame * channels + 1] } else { 0.0 }, channels > 1);
-            let mut l = interleaved[frame * channels];
-            let mut r = if channels > 1 { interleaved[frame * channels + 1] } else { l };
-            if channels == 1 || self.force_mono { r = l; }
-            if self.mid_side && channels > 1 {
-                let m = 0.5 * (l + r) * gm * if self.polarity[0] { -1.0 } else { 1.0 };
-                let s = 0.5 * (l - r) * gs * if self.polarity[1] { -1.0 } else { 1.0 };
-                let m = if self.mute[0] { 0.0 } else { m };
-                let s = if self.mute[1] { 0.0 } else { s };
-                self.scratch.push(m);
-                self.scratch.push(s);
-                l = m + s;
-                r = m - s;
-            } else {
-                l *= gl * if self.polarity[0] { -1.0 } else { 1.0 };
-                r *= gr * if self.polarity[1] { -1.0 } else { 1.0 };
-                if self.mute[0] { l = 0.0; }
-                if self.mute[1] { r = 0.0; }
-                self.scratch.push(l);
-                if channels > 1 { self.scratch.push(r); }
-            }
-            if run_fx {
-            l = cascade(&mut self.channels[0].hp, l, hp_c, self.hpf_poles, true);
-            r = cascade(&mut self.channels[1].hp, r, hp_c, self.hpf_poles, true);
-            l = cascade(&mut self.channels[0].lp, l, lp_c, self.lpf_poles, false);
-            r = cascade(&mut self.channels[1].lp, r, lp_c, self.lpf_poles, false);
-            }
-            if run_fx && self.mono_amt > 0.0 && channels > 1 {
-                let mid = 0.5 * (l + r);
-                let side = 0.5 * (l - r);
-                self.mono_lp[0] += mono_c * (side - self.mono_lp[0]);
-                let low = self.mono_lp[0];
-                let high = side - low;
-                let side = high + low * (1.0 - self.mono_amt);
-                l = mid + side;
-                r = mid - side;
-            }
-            if run_fx && self.dyn_on && self.dyn_depth > 0.0 && self.dyn_type > 0 {
-                let (bl, br) = match self.dyn_type {
-                    1 => (cascade(&mut self.dyn_mem[0], l, dyn_c, 2, true), cascade(&mut self.dyn_mem[1], r, dyn_c, 2, true)),
-                    2 => (cascade(&mut self.dyn_mem[2], l, dyn_c, 2, false), cascade(&mut self.dyn_mem[3], r, dyn_c, 2, false)),
-                    _ => {
-                        let ((hp_c, lp_c), poles) = if self.dyn_type == 3 { (bpf_narrow, 2) } else { (bpf_wide, 1) };
-                        let ql = cascade(&mut self.dyn_mem[0], l, hp_c, poles, true);
-                        let qr = cascade(&mut self.dyn_mem[1], r, hp_c, poles, true);
-                        (cascade(&mut self.dyn_mem[2], ql, lp_c, poles, false), cascade(&mut self.dyn_mem[3], qr, lp_c, poles, false))
-                    }
-                };
-                self.dyn_env += dyn_c * (0.5 * (bl.abs() + br.abs()) - self.dyn_env);
-                let g = 1.0 - (self.dyn_env * 6.0).clamp(0.0, 1.0) * self.dyn_depth;
-                if self.dyn_listen { l = bl; r = br; }
-                else { l = (l - bl) + bl * g; r = (r - br) + br * g; }
-            }
-            self.corr_xx = self.corr_xx * 0.9995 + l * l;
-            self.corr_yy = self.corr_yy * 0.9995 + r * r;
-            self.corr_xy = self.corr_xy * 0.9995 + l * r;
-            let denom = (self.corr_xx * self.corr_yy).sqrt().max(1.0e-12);
-            self.correlation = extra::correlation_db(self.corr_xy / denom);
-            match self.monitor {
-                1 => std::mem::swap(&mut l, &mut r),
-                2 => { if self.in_place { r = 0.0; } else { r = l; } }
-                3 => { if self.in_place { l = 0.0; } else { l = r; } }
-                4 => { let m = 0.5 * (l + r); l = m; r = m; }
-                5 => { let s = 0.5 * (l - r); l = s; r = -s; }
-                _ => {}
-            }
-            interleaved[frame * channels] = l;
-            if channels > 1 { interleaved[frame * channels + 1] = r; }
-        }
-        if self.bounce_on {
-            // The log is of what the plug-in outputs, so it measures after the trims, filters and monitor choice.
-            let sr = self.sample_rate as f64;
-            for frame in interleaved.chunks_exact(channels) {
-                self.bounce.process(frame[0], if channels > 1 { frame[1] } else { 0.0 }, channels > 1);
-                self.bounce_frames += 1;
-                if (self.bounce_frames as f64 / sr).floor() > ((self.bounce_frames - 1) as f64 / sr).floor() && self.bounce_rows.len() < BOUNCE_ROWS {
-                    let r = self.bounce.readings();
-                    self.bounce_rows.push([(self.bounce_frames as f64 / sr) as f32, r.momentary, r.short_term, r.integrated, r.true_peak]);
-                }
-            }
-        }
-        if self.single && channels > 1 {
-            let pairs = self.scratch.len() / 2;
-            for i in 0..pairs {
-                let other = self.scratch[i * 2 + 1];
-                let mid = 0.5 * (self.scratch[i * 2] + other);
-                self.scratch[i * 2] = mid;
-                self.scratch[i * 2 + 1] = other;
-            }
-        }
-        if self.weight > 0 {
-            for (index, sample) in self.scratch.iter_mut().enumerate() {
-                let channel = if channels > 1 { index % channels } else { 0 };
-                let mut weighted = *sample;
-                for section in self.weight_filters[channel].iter_mut().take(self.weight_filter_count) {
-                    weighted = section.process(weighted);
-                }
-                *sample = weighted * self.weight_gain;
-            }
-        }
+        let c = self.tool_coeffs();
+        self.loud.process_interleaved(interleaved, channels);
+        self.load(interleaved, channels);
+        self.trims(&c, channels);
+        if run_fx { self.filters(&c); self.mono_maker(&c, channels); self.dynamics(&c); }
+        self.correlate();
+        self.monitor_select();
+        self.store(interleaved, channels);
+        if self.bounce_on { self.bounce_block(interleaved, channels); }
+        if self.single && channels > 1 { self.sum_single(); }
+        if self.weight > 0 { self.weigh(channels); }
         let meter_ch = if self.mid_side && channels > 1 { 2 } else { channels };
         let samples = std::mem::take(&mut self.scratch);
         self.process(&samples, meter_ch);
@@ -622,7 +445,7 @@ impl Meter {
     }
 
     pub fn levels(&self, channel: usize) -> Levels {
-        let state = self.channels[channel.min(MAX_CHANNELS - 1)];
+        let state = &self.channels[channel.min(MAX_CHANNELS - 1)];
         let align_peak = 10f32.powf(self.reference_db / 20.0);
         let vu_db = self.reading(channel);
         let to_peak_db = |peak: f32| match self.kind {
@@ -723,15 +546,6 @@ fn one_pole_coeff(hz: f32, sr: f32) -> f32 {
     (1.0 - (-std::f32::consts::TAU * hz / sr).exp()).clamp(0.0, 1.0)
 }
 
-fn cascade(state: &mut [f32; 4], x: f32, coeff: f32, poles: i32, highpass: bool) -> f32 {
-    let mut y = x;
-    for i in 0..poles.max(0).min(4) as usize {
-        state[i] += coeff * (y - state[i]);
-        y = if highpass { y - state[i] } else { state[i] };
-    }
-    y
-}
-
 fn ppm_coeff(kind: i32, sr: f32) -> (f32, f32) {
     let (attack_ms, decay_db, decay_s) = match kind {
         // Type I (ITU-R BS.645-2 Annex 2 Table 1): 5 ms integration, 20 dB in 1.7 s. DIN (5) and Nordic (6).
@@ -766,6 +580,7 @@ pub struct ArcVuLevels {
 /// disk or on the host.
 pub struct Handle {
     meter: std::sync::Mutex<Meter>,
+    version: std::sync::atomic::AtomicU64,
 }
 
 /// Runs `f` on the meter under the lock. A null handle or a panic inside `f` gives `fallback`: a panic must not
@@ -773,12 +588,23 @@ pub struct Handle {
 fn with<R>(handle: *const Handle, fallback: R, f: impl FnOnce(&mut Meter) -> R) -> R {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return fallback };
     let mut meter = handle.meter.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut meter))).unwrap_or(fallback)
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut meter)));
+    handle.version.fetch_add(1, std::sync::atomic::Ordering::Release);
+    result.unwrap_or(fallback)
+}
+
+fn with_read<R>(handle: *const Handle, fallback: R, f: impl FnOnce(&Meter) -> R) -> R {
+    let Some(handle) = (unsafe { handle.as_ref() }) else { return fallback };
+    let meter = handle.meter.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&meter))).unwrap_or(fallback)
 }
 
 #[no_mangle]
 pub extern "C" fn arcvu_create(sample_rate: f64) -> *mut Handle {
-    std::panic::catch_unwind(|| Box::into_raw(Box::new(Handle { meter: std::sync::Mutex::new(Meter::new(sample_rate)) })))
+    std::panic::catch_unwind(|| Box::into_raw(Box::new(Handle {
+        meter: std::sync::Mutex::new(Meter::new(sample_rate)),
+        version: std::sync::atomic::AtomicU64::new(0),
+    })))
         .unwrap_or(std::ptr::null_mut())
 }
 
@@ -787,6 +613,12 @@ pub extern "C" fn arcvu_destroy(meter: *mut Handle) {
     if !meter.is_null() {
         unsafe { drop(Box::from_raw(meter)) }
     }
+}
+
+#[no_mangle]
+pub extern "C" fn arcvu_version(meter: *const Handle) -> u64 {
+    unsafe { meter.as_ref() }
+        .map_or(0, |handle| handle.version.load(std::sync::atomic::Ordering::Acquire))
 }
 
 #[no_mangle]
@@ -823,7 +655,7 @@ pub extern "C" fn arcvu_set_loudness(meter: *mut Handle, settings: *const ArcVuL
 #[no_mangle]
 pub extern "C" fn arcvu_get_loudness(meter: *const Handle, out: *mut ArcVuLoudSettings) {
     if out.is_null() { return; }
-    with(meter, (), |meter| {
+    with_read(meter, (), |meter| {
         unsafe { *out = ArcVuLoudSettings { on: meter.loud_on as c_int, target: meter.loud_target, ceiling: meter.loud_ceiling, scale: meter.loud_scale, unit: meter.loud_unit, window: meter.loud_window }; }
     });
 }
@@ -831,7 +663,7 @@ pub extern "C" fn arcvu_get_loudness(meter: *const Handle, out: *mut ArcVuLoudSe
 #[no_mangle]
 pub extern "C" fn arcvu_loudness(meter: *const Handle, out: *mut loudness::Readings) {
     if out.is_null() { return; }
-    with(meter, (), |meter| unsafe { *out = meter.loud.readings(); });
+    with_read(meter, (), |meter| unsafe { *out = meter.loud.readings(); });
 }
 
 #[no_mangle]
@@ -866,7 +698,7 @@ pub extern "C" fn arcvu_bounce(meter: *mut Handle, on: c_int) {
 
 #[no_mangle]
 pub extern "C" fn arcvu_bounce_readings(meter: *const Handle, out: *mut loudness::Readings, frames: *mut u64) {
-    with(meter, (), |meter| unsafe {
+    with_read(meter, (), |meter| unsafe {
         if !out.is_null() { *out = meter.bounce.readings(); }
         if !frames.is_null() { *frames = meter.bounce_frames; }
     });
@@ -876,7 +708,7 @@ pub extern "C" fn arcvu_bounce_readings(meter: *const Handle, out: *mut loudness
 #[no_mangle]
 pub extern "C" fn arcvu_bounce_rows(meter: *const Handle, out: *mut c_float, cap: c_int) -> c_int {
     if out.is_null() || cap <= 0 { return 0; }
-    with(meter, 0, |meter| {
+    with_read(meter, 0, |meter| {
         let n = meter.bounce_rows.len().min(cap as usize);
         let dest = unsafe { std::slice::from_raw_parts_mut(out, n * 5) };
         for (i, row) in meter.bounce_rows.iter().take(n).enumerate() { dest[i * 5..i * 5 + 5].copy_from_slice(row); }
@@ -954,7 +786,7 @@ pub extern "C" fn arcvu_reset_overs(meter: *mut Handle) {
 
 #[no_mangle]
 pub extern "C" fn arcvu_overs(meter: *const Handle) -> c_int {
-    with(meter, 0, |meter| meter.overs() as c_int)
+    with_read(meter, 0, |meter| meter.overs() as c_int)
 }
 
 #[no_mangle]
@@ -969,6 +801,21 @@ pub extern "C" fn arcvu_process(meter: *mut Handle, samples: *const c_float, fra
         // huge block never makes the audio thread allocate.
         for slice in all.chunks_mut(MAX_SLICE_FRAMES * channels) {
             meter.process_io(slice, channels);
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn arcvu_block(meter: *mut Handle, setup: *const ArcVuSetup, samples: *mut c_float, frames: c_int, channels: c_int) {
+    let setup = unsafe { setup.as_ref() };
+    with(meter, (), |meter| {
+        if let Some(setup) = setup { meter.apply_setup(setup); }
+        if !samples.is_null() && frames > 0 && (1..=2).contains(&channels) {
+            let channels = channels as usize;
+            let all = unsafe { std::slice::from_raw_parts_mut(samples, frames as usize * channels) };
+            for slice in all.chunks_mut(MAX_SLICE_FRAMES * channels) {
+                meter.process_io(slice, channels);
+            }
         }
     });
 }
@@ -1012,6 +859,7 @@ pub fn paint(meter: &Meter, _reference_norm: f32) -> Scene {
     THEME.with(|t| t.set(meter.theme));
     let colours = palette();
     let mut scene = Scene::new();
+    scene.cmds.reserve(1024);
     scene.fill_rect(Rect::new(0.0, 0.0, face_w, face_h), colours.page.0, colours.page.1, true);
     scene.fill_rect(Rect::new(8.0, 8.0, 10.0, 10.0), Color(0xff2a3034), Color(0xff2a3034), true);
     scene.fill_rect(Rect::new(face_w - 18.0, 8.0, 10.0, 10.0), Color(0xff2a3034), Color(0xff2a3034), true);
@@ -1025,17 +873,17 @@ pub fn paint(meter: &Meter, _reference_norm: f32) -> Scene {
     scene.text(Point::new(16.0, 25.0), "ArcVu", Color(0xfff2f6f3), 17.0, false);
 
     let bars = if meter.face == 2 {
-        vec![(Rect::new(88.0, 5.0, 82.0, 26.0), "Meter", 4),
-             (Rect::new(178.0, 5.0, 96.0, 26.0), "Display", 2),
-             (Rect::new(282.0, 5.0, 92.0, 26.0), "Settings", 7),
-             (Rect::new(12.0, 41.0, 90.0, 26.0), "Preset", 8),
-             (Rect::new(114.0, 41.0, 80.0, 26.0), "Tools", 6)]
+        [(Rect::new(88.0, 5.0, 82.0, 26.0), "Meter", 4),
+         (Rect::new(178.0, 5.0, 96.0, 26.0), "Display", 2),
+         (Rect::new(282.0, 5.0, 92.0, 26.0), "Settings", 7),
+         (Rect::new(12.0, 41.0, 90.0, 26.0), "Preset", 8),
+         (Rect::new(114.0, 41.0, 80.0, 26.0), "Tools", 6)]
     } else {
-        vec![(Rect::new(90.0, 5.0, 80.0, 26.0), "Meter", 4),
-             (Rect::new(178.0, 5.0, 100.0, 26.0), "Display", 2),
-             (Rect::new(286.0, 5.0, 78.0, 26.0), "Preset", 8),
-             (Rect::new(372.0, 5.0, 70.0, 26.0), "Tools", 6),
-             (Rect::new(450.0, 5.0, 88.0, 26.0), "Settings", 7)]
+        [(Rect::new(90.0, 5.0, 80.0, 26.0), "Meter", 4),
+         (Rect::new(178.0, 5.0, 100.0, 26.0), "Display", 2),
+         (Rect::new(286.0, 5.0, 78.0, 26.0), "Preset", 8),
+         (Rect::new(372.0, 5.0, 70.0, 26.0), "Tools", 6),
+         (Rect::new(450.0, 5.0, 88.0, 26.0), "Settings", 7)]
     };
     for (rect, caption, panel) in bars { menu_bar(&mut scene, rect, caption, meter.panel == panel); }
     let names = if meter.mid_side { ["M", "S"] } else { ["L", "R"] };
@@ -1137,7 +985,27 @@ fn menu_row(scene: &mut Scene, r: Rect, label: &str, on: bool) {
 fn value_chip(scene: &mut Scene, r: Rect, label: &str, on: bool) {
     // Green when on, a neutral milky cap when off. The label is drawn here, larger than the part's own.
     let lamp = if on { Color(0xff3dcc4a) } else { Color(0xff8c979c) };
-    goodlookindri::meters::draw_lit_key(scene, r.reduced(1.0, 1.0), "", on, lamp, false);
+    let key = [r.x.to_bits(), r.y.to_bits(), r.w.to_bits(), r.h.to_bits(), on as u32];
+    thread_local! {
+        static KEY_CACHE: std::cell::RefCell<Vec<([u32; 5], Vec<goodlookindri::scene::Cmd>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let hit = KEY_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        match cache.iter().find(|(k, _)| *k == key) {
+            Some((_, cmds)) => { scene.cmds.extend_from_slice(cmds); true }
+            None => false,
+        }
+    });
+    if !hit {
+        let mut built = Scene::new();
+        goodlookindri::meters::draw_lit_key(&mut built, r.reduced(1.0, 1.0), "", on, lamp, false);
+        scene.cmds.extend_from_slice(&built.cmds);
+        KEY_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() == 64 { cache.remove(0); }
+            cache.push((key, built.cmds));
+        });
+    }
     scene.text(Point::new(r.center().x, r.center().y + 1.0), label, if on { Color(0xff04200a) } else { Color(0xffeef3f5) }, 13.0, true);
 }
 
@@ -1169,13 +1037,16 @@ fn ref_menu(scene: &mut Scene, meter: &Meter) {
 }
 
 fn meter_menu(scene: &mut Scene, meter: &Meter) {
+    use std::fmt::Write as _;
     card(scene, Rect::new(430.0, 36.0, 246.0, 248.0));
     scene.text(Point::new(446.0, 58.0), "Peak hold", Color(0xff8b9498), 11.0, false);
     for (i, name) in ["Follow", "Auto", "Hold"].iter().enumerate() {
         value_chip(scene, Rect::new(446.0 + i as f32 * 72.0, 70.0, 68.0, 26.0), name, meter.peak_mode as i32 == i as i32);
     }
     menu_row(scene, Rect::new(438.0, 108.0, 230.0, 28.0), "Reset peak", false);
-    menu_row(scene, Rect::new(438.0, 138.0, 230.0, 28.0), &format!("Reset overs     {}", meter.overs), meter.overs > 0);
+    let mut line = String::with_capacity(32);
+    let _ = write!(line, "Reset overs     {}", meter.overs);
+    menu_row(scene, Rect::new(438.0, 138.0, 230.0, 28.0), &line, meter.overs > 0);
     menu_row(scene, Rect::new(438.0, 176.0, 230.0, 28.0), if meter.aes17 { "AES-17          on" } else { "AES-17          off" }, meter.aes17);
     menu_row(scene, Rect::new(438.0, 214.0, 230.0, 28.0), if meter.single { "Display        single" } else { "Display        dual" }, meter.single);
 }
@@ -1199,8 +1070,12 @@ fn io_menu(scene: &mut Scene, meter: &Meter) {
         ("Trim M", meter.trim[2]),
         ("Trim S", meter.trim[3]),
     ];
+    use std::fmt::Write as _;
+    let mut line = String::with_capacity(32);
     for (i, (name, db)) in trims.iter().enumerate() {
-        menu_row(scene, Rect::new(412.0, 112.0 + i as f32 * 30.0, 180.0, 28.0), &format!("{name}   {db:+.1}"), false);
+        line.clear();
+        let _ = write!(line, "{name}   {db:+.1}");
+        menu_row(scene, Rect::new(412.0, 112.0 + i as f32 * 30.0, 180.0, 28.0), &line, false);
     }
     value_chip(scene, Rect::new(416.0, 246.0, 72.0, 26.0), "Polar L", meter.polarity[0]);
     value_chip(scene, Rect::new(494.0, 246.0, 72.0, 26.0), "Polar R", meter.polarity[1]);
@@ -1209,19 +1084,41 @@ fn io_menu(scene: &mut Scene, meter: &Meter) {
 }
 
 fn tools_menu(scene: &mut Scene, meter: &Meter) {
+    use std::fmt::Write as _;
     card(scene, Rect::new(420.0, 36.0, 400.0, 188.0));
-    let slope = |poles: i32| if poles == 0 { "Off".to_string() } else { format!("{} dB", poles * 6) };
     let rows = [
-        ("High-pass", slope(meter.hpf_poles), format!("{:.0} Hz", meter.hpf_hz), meter.hpf_poles > 0),
-        ("Low-pass", slope(meter.lpf_poles), format!("{:.0} Hz", meter.lpf_hz), meter.lpf_poles > 0),
-        ("Mono maker", format!("{:.0} Hz", meter.mono_hz), format!("{:.0}%", meter.mono_amt * 100.0), meter.mono_amt > 0.0),
-        ("Dynamic", if meter.dyn_on { format!("{:.0} Hz", meter.dyn_hz) } else { "Off".to_string() }, format!("{:.0}%", meter.dyn_depth * 100.0), meter.dyn_on),
+        ("High-pass", meter.hpf_poles > 0),
+        ("Low-pass", meter.lpf_poles > 0),
+        ("Mono maker", meter.mono_amt > 0.0),
+        ("Dynamic", meter.dyn_on),
     ];
-    for (i, (name, a, b, on)) in rows.iter().enumerate() {
+    let mut a = String::with_capacity(24);
+    let mut b = String::with_capacity(24);
+    for (i, (name, on)) in rows.iter().enumerate() {
+        a.clear();
+        b.clear();
+        match i {
+            0 => {
+                if meter.hpf_poles == 0 { a.push_str("Off"); } else { let _ = write!(a, "{} dB", meter.hpf_poles * 6); }
+                let _ = write!(b, "{:.0} Hz", meter.hpf_hz);
+            }
+            1 => {
+                if meter.lpf_poles == 0 { a.push_str("Off"); } else { let _ = write!(a, "{} dB", meter.lpf_poles * 6); }
+                let _ = write!(b, "{:.0} Hz", meter.lpf_hz);
+            }
+            2 => {
+                let _ = write!(a, "{:.0} Hz", meter.mono_hz);
+                let _ = write!(b, "{:.0}%", meter.mono_amt * 100.0);
+            }
+            _ => {
+                if meter.dyn_on { let _ = write!(a, "{:.0} Hz", meter.dyn_hz); } else { a.push_str("Off"); }
+                let _ = write!(b, "{:.0}%", meter.dyn_depth * 100.0);
+            }
+        }
         let y = 52.0 + i as f32 * 40.0;
         scene.text(Point::new(436.0, y + 14.0), *name, Color(0xffe4ebe6), 13.0, false);
-        value_chip(scene, Rect::new(600.0, y, 96.0, 28.0), a, *on);
-        value_chip(scene, Rect::new(704.0, y, 96.0, 28.0), b, false);
+        value_chip(scene, Rect::new(600.0, y, 96.0, 28.0), &a, *on);
+        value_chip(scene, Rect::new(704.0, y, 96.0, 28.0), &b, false);
     }
 }
 
@@ -1230,28 +1127,31 @@ impl Meter {
 }
 
 fn more_menu(scene: &mut Scene, meter: &Meter) {
+    use std::fmt::Write as _;
     card(scene, Rect::new(400.0, 80.0, 420.0, 400.0));
-    let rows = [
-        format!("VU model {}", meter.vu_model),
-        format!("Rise {:.0}  Fall {:.0}  Over {:.1}", meter.rise_ms, meter.fall_ms, meter.overshoot),
-        format!("Weight {}", ["Off", "A", "B", "C", "D", "K"][meter.weight as usize]),
-        format!("Force mono {}", if meter.force_mono { "on" } else { "off" }),
-        format!("Link trims {}", if meter.trim_link { "on" } else { "off" }),
-        format!("In place {}", if meter.in_place { "on" } else { "off" }),
-        format!("Values {}  Hold {}  Tools {}  Label {}", on(meter.show_values), on(meter.show_hold), on(meter.show_tools), on(meter.show_label)),
-        format!("Meters only {}", if meter.meters_only { "on" } else { "off" }),
-        format!("Dyn {} {}", ["off", "HPF", "LPF", "BPF n", "BPF w"][meter.dyn_type as usize], if meter.dyn_listen { "listen" } else { "" }),
-        format!("RMS {:.0} ms  analog {}", meter.rms_ms, if meter.analog_rms { "on" } else { "off" }),
-        format!("Clip {:.1}  peak lamp {:.1}", meter.clip_db, meter.peak_thresh_db),
-        format!("Size {}", [100, 125, 150][meter.gui_scale as usize]),
-        format!("Bypass hidden {}", if meter.bypass_hidden { "on" } else { "off" }),
-        format!("Tooltips {}", on(meter.tooltips)),
-        format!("Above windows {}", on(meter.always_on_top)),
-        format!("Drag {:.1}", meter.drag_sens),
-        format!("Refresh {} Hz", meter.refresh_hz),
-    ];
-    for (i, line) in rows.iter().enumerate() {
-        menu_row(scene, Rect::new(408.0, 92.0 + i as f32 * 30.0, 404.0, 28.0), line, false);
+    let mut line = String::with_capacity(48);
+    for i in 0..17 {
+        line.clear();
+        match i {
+            0 => { let _ = write!(line, "VU model {}", meter.vu_model); }
+            1 => { let _ = write!(line, "Rise {:.0}  Fall {:.0}  Over {:.1}", meter.rise_ms, meter.fall_ms, meter.overshoot); }
+            2 => { let _ = write!(line, "Weight {}", ["Off", "A", "B", "C", "D", "K"][meter.weight as usize]); }
+            3 => { let _ = write!(line, "Force mono {}", if meter.force_mono { "on" } else { "off" }); }
+            4 => { let _ = write!(line, "Link trims {}", if meter.trim_link { "on" } else { "off" }); }
+            5 => { let _ = write!(line, "In place {}", if meter.in_place { "on" } else { "off" }); }
+            6 => { let _ = write!(line, "Values {}  Hold {}  Tools {}  Label {}", on(meter.show_values), on(meter.show_hold), on(meter.show_tools), on(meter.show_label)); }
+            7 => { let _ = write!(line, "Meters only {}", if meter.meters_only { "on" } else { "off" }); }
+            8 => { let _ = write!(line, "Dyn {} {}", ["off", "HPF", "LPF", "BPF n", "BPF w"][meter.dyn_type as usize], if meter.dyn_listen { "listen" } else { "" }); }
+            9 => { let _ = write!(line, "RMS {:.0} ms  analog {}", meter.rms_ms, if meter.analog_rms { "on" } else { "off" }); }
+            10 => { let _ = write!(line, "Clip {:.1}  peak lamp {:.1}", meter.clip_db, meter.peak_thresh_db); }
+            11 => { let _ = write!(line, "Size {}", [100, 125, 150][meter.gui_scale as usize]); }
+            12 => { let _ = write!(line, "Bypass hidden {}", if meter.bypass_hidden { "on" } else { "off" }); }
+            13 => { let _ = write!(line, "Tooltips {}", on(meter.tooltips)); }
+            14 => { let _ = write!(line, "Above windows {}", on(meter.always_on_top)); }
+            15 => { let _ = write!(line, "Drag {:.1}", meter.drag_sens); }
+            _ => { let _ = write!(line, "Refresh {} Hz", meter.refresh_hz); }
+        }
+        menu_row(scene, Rect::new(408.0, 92.0 + i as f32 * 30.0, 404.0, 28.0), &line, false);
     }
 }
 
@@ -1297,12 +1197,15 @@ fn activity_status(scene: &mut Scene, meter: &Meter, x: f32, y: f32, gap: f32) {
 
 fn hardware_row(scene: &mut Scene, meter: &Meter, y: f32, face_w: f32) {
     if meter.face == 2 {
-        scene.fill_rect(Rect::new(0.0, y - 6.0, face_w, 106.0), palette().deck.0, palette().deck.1, true);
+        let p = palette();
+        scene.fill_rect(Rect::new(0.0, y - 6.0, face_w, 106.0), p.deck.0, p.deck.1, true);
         for (i, (name, on)) in [("Auto", meter.peak_mode == PeakMode::Auto), ("Hold", meter.peak_mode == PeakMode::Hold), ("Reset", false)].iter().enumerate() {
             value_chip(scene, Rect::new(8.0 + i as f32 * 60.0, y, 56.0, 28.0), name, *on);
         }
         scene.fill_rect(Rect::new(192.0, y, 52.0, 28.0), Color(0xff090d0e), Color(0xff090d0e), true);
-        scene.text(Point::new(218.0, y + 14.0), &format!("{:03}", meter.overs.min(999)), if meter.overs > 0 { Color(0xffff4a38) } else { Color(0xff496057) }, 16.0, true);
+        let overs = meter.overs.min(999);
+        let digits = [b'0' + (overs / 100) as u8, b'0' + (overs / 10 % 10) as u8, b'0' + (overs % 10) as u8];
+        scene.text(Point::new(218.0, y + 14.0), std::str::from_utf8(&digits).unwrap_or(""), if meter.overs > 0 { Color(0xffff4a38) } else { Color(0xff496057) }, 16.0, true);
         value_chip(scene, Rect::new(248.0, y, 44.0, 28.0), "Clr", false);
         if meter.show_tools {
             value_chip(scene, Rect::new(296.0, y, 36.0, 28.0), "φL", meter.polarity[0]);
@@ -1310,8 +1213,8 @@ fn hardware_row(scene: &mut Scene, meter: &Meter, y: f32, face_w: f32) {
             value_chip(scene, Rect::new(8.0, y + 32.0, 48.0, 28.0), "L/R", !meter.mid_side);
             value_chip(scene, Rect::new(60.0, y + 32.0, 48.0, 28.0), "M/S", meter.mid_side);
         }
-        for (i, db) in [-20.0f32, -18.0, -14.0].iter().enumerate() {
-            value_chip(scene, Rect::new(112.0 + i as f32 * 38.0, y + 32.0, 36.0, 28.0), &format!("{:.0}", -db), (meter.reference_db - db).abs() < 0.2);
+        for (i, (name, db)) in [("20", -20.0f32), ("18", -18.0), ("14", -14.0)].iter().enumerate() {
+            value_chip(scene, Rect::new(112.0 + i as f32 * 38.0, y + 32.0, 36.0, 28.0), name, (meter.reference_db - db).abs() < 0.2);
         }
         let hidden_trim = if meter.mid_side { meter.trim[0].abs().max(meter.trim[1].abs()) } else { meter.trim[2].abs().max(meter.trim[3].abs()) };
         if hidden_trim > 0.05 {
@@ -1326,14 +1229,16 @@ fn hardware_row(scene: &mut Scene, meter: &Meter, y: f32, face_w: f32) {
         activity_status(scene, meter, 112.0, y + 67.0, 38.0);
         return;
     }
-    scene.fill_rect(Rect::new(0.0, y - 6.0, face_w, 70.0), palette().deck.0, palette().deck.1, true);
+    let p = palette();
+    scene.fill_rect(Rect::new(0.0, y - 6.0, face_w, 70.0), p.deck.0, p.deck.1, true);
     let keys = [("Auto", meter.peak_mode as i32 == 1), ("Hold", meter.peak_mode as i32 == 2), ("Reset", false)];
     for (i, (name, on)) in keys.iter().enumerate() {
         value_chip(scene, Rect::new(8.0 + i as f32 * 60.0, y, 56.0, 28.0), name, *on);
     }
-    let overs = format!("{:03}", meter.overs.min(999));
+    let overs = meter.overs.min(999);
+    let digits = [b'0' + (overs / 100) as u8, b'0' + (overs / 10 % 10) as u8, b'0' + (overs % 10) as u8];
     scene.fill_rect(Rect::new(192.0, y, 52.0, 28.0), Color(0xff090d0e), Color(0xff090d0e), true);
-    scene.text(Point::new(218.0, y + 14.0), &overs, if meter.overs > 0 { Color(0xffff4a38) } else { Color(0xff496057) }, 16.0, true);
+    scene.text(Point::new(218.0, y + 14.0), std::str::from_utf8(&digits).unwrap_or(""), if meter.overs > 0 { Color(0xffff4a38) } else { Color(0xff496057) }, 16.0, true);
     value_chip(scene, Rect::new(248.0, y, 44.0, 28.0), "Clr", false);
     if meter.show_tools {
         value_chip(scene, Rect::new(296.0, y, 36.0, 28.0), "φL", meter.polarity[0]);
@@ -1398,68 +1303,127 @@ fn needle_meter(scene: &mut Scene, r: Rect, name: &str, meter: &Meter, channel: 
     let point_at = |a: f32, radius: f32| pivot.add(Point::new(a.sin(), -a.cos()).mul(radius));
     // One continuous scale arc, coloured by zone, so the colours read as part of the same line as the ticks.
     let red_t = ((meter.red_db - lo) / (hi - lo)).clamp(0.0, 1.0);
-    let caution_cells: Vec<i32> = (0..40).filter(|i| lamp_zone(kind, *i, meter.red_db, meter.comfort_db) == 1.0).collect();
-    let caution_t = match (caution_cells.first(), caution_cells.last()) {
-        (Some(first), Some(_)) => Some((((*first as f32 - 0.5) / 39.0).max(0.0), red_t)), // the caution band runs right up to the red zone
+    let (zone_lo, zone_hi) = extra::scale_ends(kind);
+    let zone_span = zone_hi - zone_lo;
+    let mut caution_first: Option<i32> = None;
+    let mut caution_last: Option<i32> = None;
+    for i in 0..40 {
+        if lamp_zone(zone_lo, zone_span, kind, i, meter.red_db, meter.comfort_db) == 1.0 {
+            if caution_first.is_none() { caution_first = Some(i); }
+            caution_last = Some(i);
+        }
+    }
+    let caution_t = match (caution_first, caution_last) {
+        (Some(first), Some(_)) => Some((((first as f32 - 0.5) / 39.0).max(0.0), red_t)), // the caution band runs right up to the red zone
         _ => None,
     };
     let arc_w = (reach * 0.055).clamp(6.0, 14.0);
-    let arc_piece = |scene: &mut Scene, from: f32, to: f32, colour: Color| {
-        if to - from < 0.001 { return; }
-        let pts: Vec<Point> = (0..=24).map(|i| point_at(angle_of(from + (to - from) * i as f32 / 24.0), scale_r)).collect();
-        scene.stroke_poly(pts, colour, arc_w, false);
-    };
-    let normal_end = caution_t.map_or(red_t, |(from, _)| from);
-    arc_piece(scene, 0.0, normal_end + 0.002, ink);
-    if let Some((from, to)) = caution_t { arc_piece(scene, from, to + 0.002, caution); }
-    arc_piece(scene, red_t, 1.0, Color(0xffd8332a));
-    // Ticks sit on whole dB (or whole BBC marks) so every printed number is an integer.
     let range = hi - lo;
-    let mut ticks: Vec<(f32, bool, String)> = Vec::new();
-    if kind == 7 {
-        for half_mark in 0..=12 {
-            let mark = 1.0 + half_mark as f32 * 0.5;
-            let major = half_mark % 2 == 0;
-            ticks.push(((mark - 1.0) / 6.0, major, if major { format!("{:.0}", mark) } else { String::new() }));
+    struct TickGeometry {
+        t: f32,
+        line: Option<(Point, Point)>,
+        width: f32,
+        label: Option<(Point, String)>,
+    }
+    struct NeedleGeometry {
+        key: [u32; 7],
+        normal_arc: Option<Vec<Point>>,
+        caution_arc: Option<Vec<Point>>,
+        red_arc: Option<Vec<Point>>,
+        ticks: Vec<TickGeometry>,
+    }
+    thread_local! {
+        static NEEDLE_GEOM: std::cell::RefCell<Vec<NeedleGeometry>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let geom_key = [r.x.to_bits(), r.y.to_bits(), r.w.to_bits(), r.h.to_bits(), kind as u32, meter.red_db.to_bits(), meter.comfort_db.to_bits()];
+    NEEDLE_GEOM.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let mut idx = None;
+        for (i, g) in cache.iter().enumerate() {
+            if g.key == geom_key { idx = Some(i); break; }
         }
-    } else {
-        let raw = range / 7.5;
-        let step = [1.0f32, 2.0, 3.0, 4.0, 5.0, 10.0].into_iter().find(|v| *v >= raw).unwrap_or(10.0);
-        let minor = if range <= 30.0 { 1.0 } else { step / 2.0 };
-        let mut db = (lo / minor).ceil() * minor;
-        let mut last_major = f32::NEG_INFINITY;
-        while db <= hi + 0.001 {
-            let major = ((db / step).round() * step - db).abs() < 0.001;
-            if major { last_major = db; }
-            let text = if !major { String::new() } else if db.abs() < 0.001 { "0".to_string() } else if db > 0.0 { format!("+{:.0}", db) } else { format!("{:.0}", db) };
-            ticks.push(((db - lo) / range, major, text));
-            db += minor;
-        }
-        // Always print the end of the scale; a last labelled mark too close to it gives way to it.
-        if hi - last_major >= 0.5 {
-            if hi - last_major < 2.5 {
-                if let Some(entry) = ticks.iter_mut().rev().find(|(_, major, _)| *major) { entry.2.clear(); }
+        let idx = match idx {
+            Some(i) => i,
+            None => {
+                let build_arc = |from: f32, to: f32| -> Option<Vec<Point>> {
+                    if to - from < 0.001 { return None; }
+                    Some((0..=24).map(|i| point_at(angle_of(from + (to - from) * i as f32 / 24.0), scale_r)).collect())
+                };
+                let normal_end = caution_t.map_or(red_t, |(from, _)| from);
+                let normal_arc = build_arc(0.0, normal_end + 0.002);
+                let caution_arc = caution_t.and_then(|(from, to)| build_arc(from, to + 0.002));
+                let red_arc = build_arc(red_t, 1.0);
+                // Ticks sit on whole dB (or whole BBC marks) so every printed number is an integer.
+                let mut raw_ticks: Vec<(f32, bool, String)> = Vec::new();
+                if kind == 7 {
+                    for half_mark in 0..=12 {
+                        let mark = 1.0 + half_mark as f32 * 0.5;
+                        let major = half_mark % 2 == 0;
+                        raw_ticks.push(((mark - 1.0) / 6.0, major, if major { format!("{:.0}", mark) } else { String::new() }));
+                    }
+                } else {
+                    let raw = range / 7.5;
+                    let step = [1.0f32, 2.0, 3.0, 4.0, 5.0, 10.0].into_iter().find(|v| *v >= raw).unwrap_or(10.0);
+                    let minor = if range <= 30.0 { 1.0 } else { step / 2.0 };
+                    let mut db = (lo / minor).ceil() * minor;
+                    let mut last_major = f32::NEG_INFINITY;
+                    while db <= hi + 0.001 {
+                        let major = ((db / step).round() * step - db).abs() < 0.001;
+                        if major { last_major = db; }
+                        let text = if !major { String::new() } else if db.abs() < 0.001 { "0".to_string() } else if db > 0.0 { format!("+{:.0}", db) } else { format!("{:.0}", db) };
+                        raw_ticks.push(((db - lo) / range, major, text));
+                        db += minor;
+                    }
+                    // Always print the end of the scale; a last labelled mark too close to it gives way to it.
+                    if hi - last_major >= 0.5 {
+                        if hi - last_major < 2.5 {
+                            if let Some(entry) = raw_ticks.iter_mut().rev().find(|(_, major, _)| *major) { entry.2.clear(); }
+                        }
+                        raw_ticks.push((1.0, true, format!("{:+.0}", hi)));
+                    }
+                }
+                let inset = 1.6 / scale_r;
+                let mut ticks = Vec::with_capacity(raw_ticks.len());
+                for (t, major, text) in raw_ticks {
+                    let a = angle_of(t) + if t <= 0.0 { inset } else if t >= 1.0 { -inset } else { 0.0 };
+                    let draw_line = t > 0.0 && t < 1.0;
+                    let draw_text = !text.is_empty();
+                    let dir = if draw_line || draw_text { Some(Point::new(a.sin(), -a.cos())) } else { None };
+                    let line = if draw_line {
+                        let dir = dir.unwrap();
+                        Some((pivot.add(dir.mul(scale_r - arc_w * 0.5 - if major { reach * 0.1 } else { reach * 0.05 })), pivot.add(dir.mul(scale_r))))
+                    } else { None };
+                    let label = if draw_text {
+                        let dir = dir.unwrap();
+                        Some((pivot.add(dir.mul(scale_r + arc_w * 0.5 + label_size * 1.1 + 3.0)), text))
+                    } else { None };
+                    ticks.push(TickGeometry { t, line, width: if major { 4.4 } else { 2.4 }, label });
+                }
+                let g = NeedleGeometry { key: geom_key, normal_arc, caution_arc, red_arc, ticks };
+                if cache.len() == 8 { cache.remove(0); }
+                cache.push(g);
+                cache.len() - 1
             }
-            ticks.push((1.0, true, format!("{:+.0}", hi)));
+        };
+        let g = &cache[idx];
+        if let Some(pts) = &g.normal_arc { scene.stroke_poly(pts.clone(), ink, arc_w, false); }
+        if let Some(pts) = &g.caution_arc { scene.stroke_poly(pts.clone(), caution, arc_w, false); }
+        if let Some(pts) = &g.red_arc { scene.stroke_poly(pts.clone(), Color(0xffd8332a), arc_w, false); }
+        for tg in &g.ticks {
+            let t = tg.t;
+            let db = lo + t * range;
+            let danger = if kind == 7 { t >= (meter.red_db - lo) / range } else { db >= meter.red_db - 0.001 };
+            let in_caution = caution_t.is_some_and(|(from, to)| t >= from && t <= to) && !danger;
+            let tick_colour = if danger { Color(0xffd8332a) } else if in_caution { caution } else { ink };
+            let label_colour = if danger { danger_text } else { ink };
+            if let Some((a, b)) = tg.line {
+                scene.line(a, b, tick_colour, tg.width);
+            }
+            if let Some((at, text)) = &tg.label {
+                scene.text(*at, text.clone(), label_colour, label_size, true);
+            }
         }
-    }
-    for (t, major, text) in ticks {
-        // End ticks sit just inside the arc's end so they join it instead of poking out as a bracket.
-        let inset = 1.6 / scale_r;
-        let a = angle_of(t) + if t <= 0.0 { inset } else if t >= 1.0 { -inset } else { 0.0 };
-        let db = lo + t * range;
-        let danger = if kind == 7 { t >= (meter.red_db - lo) / range } else { db >= meter.red_db - 0.001 };
-        let in_caution = caution_t.is_some_and(|(from, to)| t >= from && t <= to) && !danger;
-        let tick_colour = if danger { Color(0xffd8332a) } else if in_caution { caution } else { ink };
-        let label_colour = if danger { danger_text } else { ink };
-        // The arc itself ends the scale, so no tick is drawn at the two ends (they looked like loose brackets).
-        if t > 0.0 && t < 1.0 {
-            scene.line(point_at(a, scale_r - arc_w * 0.5 - if major { reach * 0.1 } else { reach * 0.05 }), point_at(a, scale_r), tick_colour, if major { 4.4 } else { 2.4 });
-        }
-        if !text.is_empty() {
-            scene.text(point_at(a, scale_r + arc_w * 0.5 + label_size * 1.1 + 3.0), &text, label_colour, label_size, true);
-        }
-    }
+    });
     let (title, standard) = match kind {
         1 => ("RMS", ""),
         2 => ("K-12", "0 = -12 dBFS"),
@@ -1480,8 +1444,10 @@ fn needle_meter(scene: &mut Scene, r: Rect, name: &str, meter: &Meter, channel: 
     // Needle: a dark blade with a soft shadow beside it.
     let t = ((levels.vu_db.max(lo - 6.0) - lo) / (hi - lo)).clamp(-0.05, 1.04);
     let a = angle_of(t);
-    scene.line(pivot.add(Point::new(2.5, 2.5)), point_at(a, reach).add(Point::new(2.5, 2.5)), Color(0x38000000), 6.0);
-    scene.line(point_at(a, -10.0), point_at(a, reach), needle_colour, 4.8);
+    let tip = Point::new(a.sin(), -a.cos());
+    let reach_point = pivot.add(tip.mul(reach));
+    scene.line(pivot.add(Point::new(2.5, 2.5)), reach_point.add(Point::new(2.5, 2.5)), Color(0x38000000), 6.0);
+    scene.line(pivot.add(tip.mul(-10.0)), reach_point, needle_colour, 4.8);
     scene.pop_clip();
     // Pivot cover and the shield that hides the needle's tail.
     let shield = Rect::new(dial.x, pivot.y + 6.0, dial.w, dial.bottom() - pivot.y - 6.0);
@@ -1531,13 +1497,18 @@ fn plate(scene: &mut Scene, r: Rect) -> Rect {
 /// Soft halo drawn behind a lit lamp so the display reads as backlit.
 fn halo(color: Color) -> Color { Color((color.0 & 0x00ffffff) | 0x38000000) }
 
-fn lamp_zone(kind: i32, index: i32, red_db: f32, comfort: f32) -> f32 {
-    let (lo, hi) = extra::scale_ends(kind);
-    let db = lo + (hi - lo) * (index as f32 / 39.0);
+fn lamp_zone(lo: f32, span: f32, kind: i32, index: i32, red_db: f32, comfort: f32) -> f32 {
+    let db = lo + span * (index as f32 / 39.0);
     if db >= red_db { 2.0 }
     else if (2..=4).contains(&kind) && db >= -comfort && db <= comfort { 1.0 }
     else if db >= red_db - 6.0 { 1.0 }
     else { 0.0 }
+}
+
+/// The 40 lamp captions of every scale, made once.
+fn scale_captions(kind: i32) -> &'static [String] {
+    static ALL: std::sync::OnceLock<Vec<Vec<String>>> = std::sync::OnceLock::new();
+    &ALL.get_or_init(|| (0..=8).map(|k| (0..40).map(|i| extra::scale_caption(k, i)).collect()).collect())[kind as usize]
 }
 
 const THEME_COUNT: i32 = 3;
@@ -1554,10 +1525,18 @@ struct Palette {
 
 thread_local! { static THEME: std::cell::Cell<i32> = const { std::cell::Cell::new(0) }; }
 
-fn palette() -> Palette {
-    match THEME.with(|t| t.get()) {
+fn palette() -> &'static Palette {
+    static PALETTES: [Palette; 3] = [
+        Palette {
+            low: (Color(0xff3dcc4a), Color(0xff1b4422)),
+            mid: (Color(0xfff0d23a), Color(0xff4d4619)),
+            high: (Color(0xffff3a2a), Color(0xff4f1c18)),
+            page: (Color(0xff30383d), Color(0xff161b1e)),
+            bezel: (Color(0xff56626a), Color(0xff1d2327), Color(0xff8a979f)),
+            deck: (Color(0xff2a3237), Color(0xff1a1f22)),
+        },
         // Amber: warm lamps on brown-black, like a lit valve console.
-        1 => Palette {
+        Palette {
             low: (Color(0xffffa21f), Color(0xff4a2e0c)),
             mid: (Color(0xffffe27a), Color(0xff4d4219)),
             high: (Color(0xffff3a2a), Color(0xff4f1c18)),
@@ -1566,7 +1545,7 @@ fn palette() -> Palette {
             deck: (Color(0xff332b24), Color(0xff1c1713)),
         },
         // Ice: cold cyan lamps on blue steel.
-        2 => Palette {
+        Palette {
             low: (Color(0xff2ad4ff), Color(0xff0e3140)),
             mid: (Color(0xffc9f1ff), Color(0xff2c4752)),
             high: (Color(0xffff4a78), Color(0xff4f1c2c)),
@@ -1574,19 +1553,11 @@ fn palette() -> Palette {
             bezel: (Color(0xff526a7a), Color(0xff172028), Color(0xff8fb1c4)),
             deck: (Color(0xff22313a), Color(0xff131c22)),
         },
-        _ => Palette {
-            low: (Color(0xff3dcc4a), Color(0xff1b4422)),
-            mid: (Color(0xfff0d23a), Color(0xff4d4619)),
-            high: (Color(0xffff3a2a), Color(0xff4f1c18)),
-            page: (Color(0xff30383d), Color(0xff161b1e)),
-            bezel: (Color(0xff56626a), Color(0xff1d2327), Color(0xff8a979f)),
-            deck: (Color(0xff2a3237), Color(0xff1a1f22)),
-        },
-    }
+    ];
+    &PALETTES[match THEME.with(|t| t.get()) { 1 => 1, 2 => 2, _ => 0 }]
 }
 
-fn zone_color(zone: f32, lit: bool) -> Color {
-    let p = palette();
+fn zone_color(p: &Palette, zone: f32, lit: bool) -> Color {
     let pair = if zone >= 2.0 { p.high } else if zone >= 1.0 { p.mid } else { p.low };
     if lit { pair.0 } else { pair.1 }
 }
@@ -1629,9 +1600,15 @@ fn seven_segment(scene: &mut Scene, x: f32, y: f32, h: f32, ch: char, lit: Color
 
 /// A level as fixed-width digital digits, one decimal, right-aligned in `chars` cells ("--.-" when silent).
 fn digital_value(scene: &mut Scene, at: Point, h: f32, db: f32, chars: usize, lit: Color) {
-    let text = if db < -99.0 { "-".repeat(chars.saturating_sub(2)) + ".-" } else { format!("{:>width$.1}", db.min(99.9), width = chars) };
     let cell = h * 0.58 + h * 0.14 * 1.2;
     let mut x = at.x;
+    if db < -99.0 {
+        for _ in 0..chars.saturating_sub(2) { seven_segment(scene, x, at.y, h, '-', lit); x += cell; }
+        x += seven_segment(scene, x, at.y, h, '.', lit);
+        seven_segment(scene, x, at.y, h, '-', lit);
+        return;
+    }
+    let text = format!("{:>width$.1}", db.min(99.9), width = chars);
     for ch in text.chars() {
         if ch == '.' { x += seven_segment(scene, x, at.y, h, ch, lit); } else { seven_segment(scene, x, at.y, h, ch, lit); x += cell; }
     }
@@ -1674,48 +1651,126 @@ fn digital_panel(scene: &mut Scene, r: Rect, meter: &Meter, names: [&str; 2]) {
 fn well(scene: &mut Scene, r: Rect, name: &str, meter: &Meter, channel: usize) {
     let levels = meter.levels(channel);
     let kind = meter.kind;
+    let p = palette();
+    let (zone_lo, zone_hi) = extra::scale_ends(kind);
+    let zone_span = zone_hi - zone_lo;
     plate(scene, r);
     scene.text(Point::new(r.x + 12.0, r.y + 17.0), name, Color(0xffeaf0f2), 15.0, false);
-    let half_w = (r.w - 28.0) * 0.5;
-    let sagitta = 36.0;
-    let radius = (half_w * half_w + sagitta * sagitta) / (2.0 * sagitta);
-    let half = (half_w / radius).asin();
-    let centre = Point::new(r.center().x, r.y + 44.0 + radius);
-    let mut ribbon = Vec::new();
-    for i in 0..16 {
-        let a = -half - 0.01 + (2.0 * half + 0.02) * i as f32 / 15.0;
-        ribbon.push(centre.add(Point::new(a.sin(), -a.cos()).mul(radius + 8.0)));
+    struct WellGeometry {
+        key: [u32; 7],
+        radius: f32,
+        half: f32,
+        step: f32,
+        width: f32,
+        centre: Point,
+        ribbon: [Point; 32],
+        tiers: [u8; 40],
+        caption_at: [Point; 40],
+        normal_pts: [[Point; 4]; 40],
+        halo_pts: [[Point; 4]; 40],
+        peak_pts: [[Point; 4]; 40],
     }
-    for i in (0..16).rev() {
-        let a = -half - 0.01 + (2.0 * half + 0.02) * i as f32 / 15.0;
-        ribbon.push(centre.add(Point::new(a.sin(), -a.cos()).mul(radius - 44.0)));
+    thread_local! {
+        static WELL_GEOM: std::cell::RefCell<Vec<WellGeometry>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    scene.fill_poly(ribbon, Color(0xff060b0d), Color(0xff060b0d));
-    let step = 2.0 * half / 39.0;
-    let width = step * radius * 0.75;
+    let key = [r.x.to_bits(), r.y.to_bits(), r.w.to_bits(), r.h.to_bits(), kind as u32, meter.red_db.to_bits(), meter.comfort_db.to_bits()];
     let vu_led = extra::lit_lamp(kind, levels.vu_db);
     let peak_led = if levels.peak_pos < 0.0 { None } else { Some((levels.peak_pos * 39.0).round() as i32) };
-    for i in 0..40 {
-        let a = -half + step * i as f32;
-        let dir = Point::new(a.sin(), -a.cos());
-        let on = vu_led.is_some_and(|end| i <= end);
-        let colour = zone_color(lamp_zone(kind, i, meter.red_db, meter.comfort_db), on);
-        if on { lamp(scene, centre, dir, radius - 41.0, radius - 13.0, width * 1.5, halo(colour)); }
-        lamp(scene, centre, dir, radius - 37.0, radius - 17.0, width, colour);
-        if i % 3 == 0 || i == 39 {
-            scene.text(centre.add(dir.mul(radius - 4.0)), &extra::scale_caption(kind, i), Color(0xffeaf0f2), 11.5, true);
+    let lit_end = match vu_led { Some(end) => end.clamp(-1, 39), None => -1 };
+    let lit_colours = [p.low.0, p.mid.0, p.high.0];
+    let dim_colours = [p.low.1, p.mid.1, p.high.1];
+    let captions = scale_captions(kind);
+    WELL_GEOM.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let mut idx = None;
+        for (i, g) in cache.iter().enumerate() {
+            if g.key == key { idx = Some(i); break; }
         }
-    }
-    if let Some(peak) = peak_led {
-        let a = -half + step * peak as f32;
-        lamp(scene, centre, Point::new(a.sin(), -a.cos()), radius - 39.0, radius - 15.0, width * 0.3, Color(0xffffffff));
-    }
+        let idx = match idx {
+            Some(i) => i,
+            None => {
+                let half_w = (r.w - 28.0) * 0.5;
+                let sagitta = 36.0;
+                let radius = (half_w * half_w + sagitta * sagitta) / (2.0 * sagitta);
+                let half = (half_w / radius).asin();
+                let centre = Point::new(r.center().x, r.y + 44.0 + radius);
+                let dirs: [Point; 16] = std::array::from_fn(|i| {
+                    let a = -half - 0.01 + (2.0 * half + 0.02) * i as f32 / 15.0;
+                    Point::new(a.sin(), -a.cos())
+                });
+                let mut ribbon = [Point::new(0.0, 0.0); 32];
+                for i in 0..16 {
+                    ribbon[i] = centre.add(dirs[i].mul(radius + 8.0));
+                }
+                for (k, i) in (0..16).rev().enumerate() {
+                    ribbon[16 + k] = centre.add(dirs[i].mul(radius - 44.0));
+                }
+                let step = 2.0 * half / 39.0;
+                let width = step * radius * 0.75;
+                let lamps: [Point; 40] = std::array::from_fn(|i| {
+                    let a = -half + step * i as f32;
+                    Point::new(a.sin(), -a.cos())
+                });
+                let lamp_points = |dir: Point, r0: f32, r1: f32, width: f32| -> [Point; 4] {
+                    let side = Point::new(-dir.y, dir.x).mul(width * 0.5);
+                    let a = centre.add(dir.mul(r0));
+                    let b = centre.add(dir.mul(r1));
+                    [a.add(side), b.add(side.mul(0.82)), b.add(side.mul(-0.82)), a.add(side.mul(-1.0))]
+                };
+                let normal_pts = std::array::from_fn(|i| lamp_points(lamps[i], radius - 37.0, radius - 17.0, width));
+                let halo_pts = std::array::from_fn(|i| lamp_points(lamps[i], radius - 41.0, radius - 13.0, width * 1.5));
+                let peak_pts = std::array::from_fn(|i| lamp_points(lamps[i], radius - 39.0, radius - 15.0, width * 0.3));
+                let tiers = std::array::from_fn(|i| lamp_zone(zone_lo, zone_span, kind, i as i32, meter.red_db, meter.comfort_db) as u8);
+                let caption_at = std::array::from_fn(|i| centre.add(lamps[i].mul(radius - 4.0)));
+                let g = WellGeometry { key, radius, half, step, width, centre, ribbon, tiers, caption_at, normal_pts, halo_pts, peak_pts };
+                if cache.len() == 8 { cache.remove(0); }
+                cache.push(g);
+                cache.len() - 1
+            }
+        };
+        let geom = &cache[idx];
+        let radius = geom.radius;
+        let half = geom.half;
+        let step = geom.step;
+        let width = geom.width;
+        let centre = geom.centre;
+        let mut ribbon = Vec::with_capacity(32);
+        ribbon.extend_from_slice(&geom.ribbon);
+        scene.fill_poly(ribbon, Color(0xff060b0d), Color(0xff060b0d));
+        for (i, (((normal, halo_pts), &tier), &caption_at)) in
+            geom.normal_pts.iter().zip(geom.halo_pts.iter()).zip(geom.tiers.iter()).zip(geom.caption_at.iter()).enumerate()
+        {
+            let on = i as i32 <= lit_end;
+            let tier = tier as usize;
+            let colour = if on { lit_colours[tier] } else { dim_colours[tier] };
+            if on {
+                let glow = halo(colour);
+                scene.fill_poly(Vec::from(*halo_pts), glow, glow);
+            }
+            scene.fill_poly(Vec::from(*normal), colour, colour);
+            if i % 3 == 0 {
+                scene.text(caption_at, captions[i].clone(), Color(0xffeaf0f2), 11.5, true);
+            }
+        }
+        if let Some(peak) = peak_led {
+            if (0..40).contains(&peak) {
+                let colour = Color(0xffffffff);
+                scene.fill_poly(Vec::from(geom.peak_pts[peak as usize]), colour, colour);
+            } else {
+                let a = -half + step * peak as f32;
+                lamp(scene, centre, Point::new(a.sin(), -a.cos()), radius - 39.0, radius - 15.0, width * 0.3, Color(0xffffffff));
+            }
+        }
+    });
     if levels.clip { scene.text(Point::new(r.right() - 44.0, r.y + 14.0), "CLIP", Color(0xffe0352b), 13.0, false); }
 }
 
 fn horizontal_meter(scene: &mut Scene, r: Rect, name: &str, meter: &Meter, channel: usize) {
     let levels = meter.levels(channel);
     let kind = meter.kind;
+    let p = palette();
+    let (zone_lo, zone_hi) = extra::scale_ends(kind);
+    let zone_span = zone_hi - zone_lo;
     let glass = plate(scene, r);
     let window = Rect::new(glass.x + 6.0, glass.y + 4.0, glass.w - 12.0, (glass.h - 8.0).max(36.0));
     scene.fill_round(window, 3.0, Color(0xff070808), Color(0xff040505), true);
@@ -1725,13 +1780,14 @@ fn horizontal_meter(scene: &mut Scene, r: Rect, name: &str, meter: &Meter, chann
     let step = row.w / n as f32;
     let vu_led = extra::lit_lamp(kind, levels.vu_db);
     let peak_led = if levels.peak_pos < 0.0 { None } else { Some((levels.peak_pos * 39.0).round() as i32) };
+    let captions = scale_captions(kind);
     for i in 0..n {
         let x = row.x + i as f32 * step;
         let on = vu_led.is_some_and(|end| i <= end);
-        let color = zone_color(lamp_zone(kind, i, meter.red_db, meter.comfort_db), on);
+        let color = zone_color(&p, lamp_zone(zone_lo, zone_span, kind, i, meter.red_db, meter.comfort_db), on);
         if on { scene.fill_rect(Rect::new(x - 1.0, row.y - 3.0, step + 1.0, row.h + 6.0), halo(color), halo(color), true); }
         scene.fill_rect(Rect::new(x + 0.4, row.y, (step - 1.0).max(2.0), row.h), color, color, true);
-        scene.text(Point::new(x + step * 0.5, row.y - 8.0), &extra::scale_caption(kind, i), Color(0xffeaf0f2), 10.0, true);
+        scene.text(Point::new(x + step * 0.5, row.y - 8.0), captions[i as usize].clone(), Color(0xffeaf0f2), 10.0, true);
     }
     if let Some(peak) = peak_led {
         let x = row.x + peak as f32 * step;
@@ -1751,6 +1807,9 @@ fn inactive(scene: &mut Scene, r: Rect) {
 /// Both channels in one window, bars side by side with a shared scale between them.
 fn stereo_vertical_meter(scene: &mut Scene, r: Rect, names: [&str; 2], meter: &Meter) {
     let kind = meter.kind;
+    let p = palette();
+    let (zone_lo, zone_hi) = extra::scale_ends(kind);
+    let zone_span = zone_hi - zone_lo;
     plate(scene, r);
     let slot = Rect::new(r.x + 14.0, r.y + 56.0, r.w - 28.0, r.h - 68.0);
     scene.fill_round(slot, 3.0, Color(0xff070808), Color(0xff040505), true);
@@ -1772,7 +1831,7 @@ fn stereo_vertical_meter(scene: &mut Scene, r: Rect, names: [&str; 2], meter: &M
         for i in 0..40 {
             let y = top + height - (i as f32 + 1.0) * step;
             let on = vu_led.is_some_and(|end| i <= end);
-            let color = zone_color(lamp_zone(kind, i, meter.red_db, meter.comfort_db), on);
+            let color = zone_color(&p, lamp_zone(zone_lo, zone_span, kind, i, meter.red_db, meter.comfort_db), on);
             if on { scene.fill_rect(Rect::new(x - 3.0, y - 0.6, bar_w + 6.0, step + 1.0), halo(color), halo(color), true); }
             scene.fill_rect(Rect::new(x, y + 0.4, bar_w, (step - 1.0).max(2.0)), color, color, true);
         }
@@ -1785,10 +1844,11 @@ fn stereo_vertical_meter(scene: &mut Scene, r: Rect, names: [&str; 2], meter: &M
             scene.fill_ellipse(Rect::new(centre - 5.0, slot.y - 12.0, 10.0, 10.0), Color(0xffff2a22), Color(0xffff2a22));
         }
     }
+    let captions = scale_captions(kind);
     for i in 0..40 {
         if i % 2 == 0 || i == 39 {
             let y = top + height - (i as f32 + 1.0) * step;
-            scene.text(Point::new(mid, y + step * 0.5 + 3.5), &extra::scale_caption(kind, i), Color(0xffeaf0f2), 11.0, true);
+            scene.text(Point::new(mid, y + step * 0.5 + 3.5), captions[i as usize].clone(), Color(0xffeaf0f2), 11.0, true);
         }
     }
 }
@@ -1821,9 +1881,10 @@ pub struct ArcVuPaint {
     pub text: [u8; 48],
 }
 
-fn pack(cmd: &goodlookindri::scene::Cmd) -> ArcVuPaint {
+// Writes `cmd` into `out`. The slot is zeroed first because the editor compares whole slots: every field not set here is 0.
+fn pack(cmd: &goodlookindri::scene::Cmd, out: &mut ArcVuPaint) {
     use goodlookindri::scene::Cmd::*;
-    let mut out = ArcVuPaint {
+    *out = ArcVuPaint {
         kind: 0,
         x: 0.0,
         y: 0.0,
@@ -1887,12 +1948,12 @@ fn pack(cmd: &goodlookindri::scene::Cmd) -> ArcVuPaint {
         FillPoly { pts, top, bottom, diagonal } => {
             out.kind = 7;
             out.c0 = top.0; out.c1 = bottom.0; out.flags = *diagonal as c_int;
-            put_pts(&mut out, pts);
+            put_pts(out, pts);
         }
         StrokePoly { pts, color, width, closed } => {
             out.kind = 8;
             out.c0 = color.0; out.width = *width; out.flags = *closed as c_int;
-            put_pts(&mut out, pts);
+            put_pts(out, pts);
         }
         StrokeArc { center, radius, from, to, color, width } => {
             out.kind = 9;
@@ -1902,17 +1963,81 @@ fn pack(cmd: &goodlookindri::scene::Cmd) -> ArcVuPaint {
         Text { at, text, color, size, center } => {
             out.kind = 10;
             out.x = at.x; out.y = at.y; out.w = *size; out.c0 = color.0; out.flags = *center as c_int;
-            put_text(&mut out, text);
+            put_text(out, text);
         }
         ClipRound { rect, radius } => {
             out.kind = 11;
             out.x = rect.x; out.y = rect.y; out.w = rect.w; out.h = rect.h; out.radius = *radius;
         }
         PopClip => out.kind = 12,
-        // `lower_basic` removes the 0.2 commands before packing.
+        // Fill, Shadow, InnerShadow and Image are lowered by `lower_into` before they get here.
         _ => {}
     }
-    out
+}
+
+// Same rules as goodlookindri's `Scene::lower_basic` at the pinned revision, one command at a time, so no
+// intermediate Scene is built. `arcvu_paint_matches_lower_basic` checks them against the library on every page.
+fn lower_into(cmd: &goodlookindri::scene::Cmd, dest: &mut [ArcVuPaint], n: &mut usize) {
+    use goodlookindri::scene::{Cmd, Shape};
+    match *cmd {
+        Cmd::Fill { shape, paint, feather, .. } => {
+            let (a, b, vertical) = two_stop(shape, &paint);
+            if feather > 0.0 {
+                let k = |c: Color| c.with_alpha(1.0 - (1.0 - c.alpha_f()).powf(1.0 / 3.0));
+                let (ka, kb) = (k(a), k(b));
+                for i in 0..3 { basic_fill(shape.expanded(-feather * (1.0 + 2.0 * i as f32) / 6.0), ka, kb, vertical, dest, n); }
+            } else {
+                basic_fill(shape, a, b, vertical, dest, n);
+            }
+        }
+        Cmd::Shadow { shape, sigma, color } => {
+            let c = color.with_alpha(color.alpha_f() * 0.3);
+            for i in 0..4 { basic_fill(shape.expanded(sigma * (1.5 - 0.75 * i as f32)), c, c, true, dest, n); }
+        }
+        Cmd::InnerShadow { shape, sigma, color, .. } => {
+            let (c, w) = (color.with_alpha(color.alpha_f() * 0.5), sigma.max(0.5));
+            match shape.expanded(-w * 0.5) {
+                Shape::Ellipse(rect) => put(&Cmd::StrokeEllipse { rect, color: c, width: w }, dest, n),
+                Shape::Round(rect, radius) => put(&Cmd::StrokeRoundRect { rect, radius, color: c, width: w }, dest, n),
+            }
+        }
+        Cmd::Image { .. } => {}
+        _ => put(cmd, dest, n),
+    }
+}
+
+fn basic_fill(shape: goodlookindri::scene::Shape, top: Color, bottom: Color, vertical: bool, dest: &mut [ArcVuPaint], n: &mut usize) {
+    use goodlookindri::scene::{Cmd, Shape};
+    match shape {
+        Shape::Ellipse(rect) => put(&Cmd::FillEllipse { rect, top, bottom, diagonal: !vertical && top != bottom }, dest, n),
+        Shape::Round(rect, radius) => put(&Cmd::FillRoundRect { rect, radius, top, bottom, vertical }, dest, n),
+    }
+}
+
+fn put(cmd: &goodlookindri::scene::Cmd, dest: &mut [ArcVuPaint], n: &mut usize) {
+    if let Some(slot) = dest.get_mut(*n) {
+        pack(cmd, slot);
+        *n += 1;
+    }
+}
+
+// Copy of the private `two_stop` in goodlookindri's scene.rs (same operations in the same order).
+fn two_stop(shape: goodlookindri::scene::Shape, paint: &goodlookindri::scene::Paint) -> (Color, Color, bool) {
+    use goodlookindri::scene::Paint;
+    match *paint {
+        Paint::Solid(c) => (c, c, true),
+        Paint::Linear { stops, angle } => {
+            let (dx, dy) = (angle.cos(), angle.sin());
+            let vertical = dx.abs() < 0.38;
+            let flip = if vertical { dy < 0.0 } else { dx < 0.0 };
+            if flip { (stops.last(), stops.first(), vertical) } else { (stops.first(), stops.last(), vertical) }
+        }
+        Paint::Radial { stops, center, focus, .. } => {
+            let flip = focus.x + focus.y > center.x + center.y + 1e-3 * shape.rect().w.max(1.0);
+            if flip { (stops.last(), stops.first(), false) } else { (stops.first(), stops.last(), false) }
+        }
+        Paint::Conic { stops, .. } => (stops.first(), stops.at(0.5), false),
+    }
 }
 
 #[no_mangle]
@@ -1920,16 +2045,57 @@ pub extern "C" fn arcvu_paint(meter: *const Handle, reference_norm: c_float, out
     if out.is_null() || cap <= 0 {
         return 0;
     }
-    with(meter, 0, |meter| {
-        // The 0.2 parts use shaded fills, shadows and glow; the JUCE side replays the original commands.
-        let scene = paint(meter, reference_norm).lower_basic();
-        let n = scene.cmds.len().min(cap as usize);
-        let dest = unsafe { std::slice::from_raw_parts_mut(out, n) };
-        for (slot, cmd) in dest.iter_mut().zip(scene.cmds.iter()) {
-            *slot = pack(cmd);
+    with_read(meter, 0, |meter| {
+        // The 0.2 parts use shaded fills, shadows and glow; the JUCE side replays the lowered basic commands.
+        let scene = paint(meter, reference_norm);
+        let dest = unsafe { std::slice::from_raw_parts_mut(out, cap as usize) };
+        let mut n = 0;
+        for cmd in &scene.cmds {
+            lower_into(cmd, dest, &mut n);
         }
         n as c_int
     })
+}
+
+#[cfg(test)]
+#[test]
+fn arcvu_paint_matches_lower_basic() {
+    // Every page: the slots from lower_into must equal pack(lower_basic(...)) byte for byte, with the slots
+    // starting full of garbage, as the editor reuses them.
+    let size = std::mem::size_of::<ArcVuPaint>();
+    let bytes = |p: &ArcVuPaint| unsafe { std::slice::from_raw_parts(p as *const ArcVuPaint as *const u8, size) }.to_vec();
+    for face in 0..3 {
+        for skin in 0..2 {
+            for theme in 0..3 {
+                for panel in 0..10 {
+                    for (loud_on, single, meters_only) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
+                        let mut meter = Meter::new(48_000.0);
+                        meter.face = face;
+                        meter.skin = skin;
+                        meter.theme = theme;
+                        meter.panel = panel;
+                        meter.loud_on = loud_on;
+                        meter.single = single;
+                        meter.meters_only = meters_only;
+                        let scene = paint(&meter, 0.5);
+                        // A command lowers to at most four basic ones.
+                        let mut got: Vec<ArcVuPaint> = (0..4 * scene.cmds.len() + 8).map(|_| unsafe { std::mem::zeroed() }).collect();
+                        unsafe { std::ptr::write_bytes(got.as_mut_ptr(), 0xAB, got.len()) };
+                        let mut n = 0;
+                        for cmd in &scene.cmds { lower_into(cmd, &mut got, &mut n); }
+                        let want = scene.lower_basic();
+                        assert_eq!(n, want.cmds.len(), "count on face {face} skin {skin} theme {theme} panel {panel}");
+                        for (slot, cmd) in got.iter().zip(want.cmds.iter()) {
+                            let mut expect: ArcVuPaint = unsafe { std::mem::zeroed() };
+                            unsafe { std::ptr::write_bytes(&mut expect, 0xAB, 1) };
+                            pack(cmd, &mut expect);
+                            assert!(bytes(slot) == bytes(&expect), "slot differs on face {face} skin {skin} theme {theme} panel {panel}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[no_mangle]
@@ -1937,7 +2103,7 @@ pub extern "C" fn arcvu_levels(meter: *const Handle, channel: c_int, out: *mut A
     if out.is_null() {
         return;
     }
-    with(meter, (), |meter| {
+    with_read(meter, (), |meter| {
         let levels = meter.levels(channel.max(0) as usize);
         unsafe {
             *out = ArcVuLevels {
@@ -2596,6 +2762,53 @@ mod tests {
         arcvu_bounce(meter, 1);
         assert_eq!(arcvu_bounce_rows(meter, rows.as_mut_ptr(), 10), 0);
         arcvu_destroy(meter);
+    }
+
+    #[test]
+    fn bounce_block_matches_per_frame_rows_at_fractional_rates() {
+        for sample_rate in [44_100.1, 48_000.25] {
+            let sr = sample_rate as f32 as f64;
+            let frames = (sr * 2.0).ceil() as usize + 8;
+            let samples: Vec<f32> = (0..frames).flat_map(|i| {
+                let phase = std::f32::consts::TAU * 997.0 * i as f32 / sr as f32;
+                let left = 0.2 * phase.sin();
+                [left, -0.75 * left]
+            }).collect();
+            let mut batched = Meter::new(sample_rate);
+            let mut reference = Meter::new(sample_rate);
+            let mut done = 0;
+            for block_size in [1, 512, 8192].into_iter().cycle() {
+                if done == frames { break; }
+                let count = block_size.min(frames - done);
+                batched.bounce_block(&samples[done * 2..(done + count) * 2], 2);
+                for frame in samples[done * 2..(done + count) * 2].chunks_exact(2) {
+                    reference.bounce.process(frame[0], frame[1], true);
+                    reference.bounce_frames += 1;
+                    if (reference.bounce_frames as f64 / sr).floor() > ((reference.bounce_frames - 1) as f64 / sr).floor() {
+                        let r = reference.bounce.readings();
+                        reference.bounce_rows.push([(reference.bounce_frames as f64 / sr) as f32, r.momentary, r.short_term, r.integrated, r.true_peak]);
+                    }
+                }
+                done += count;
+            }
+            assert_eq!(batched.bounce_frames, reference.bounce_frames);
+            assert_eq!(batched.bounce_rows, reference.bounce_rows, "sample rate {sample_rate}");
+            let actual = batched.bounce.readings();
+            let expected = reference.bounce.readings();
+            assert_eq!(actual.momentary.to_bits(), expected.momentary.to_bits());
+            assert_eq!(actual.short_term.to_bits(), expected.short_term.to_bits());
+            assert_eq!(actual.integrated.to_bits(), expected.integrated.to_bits());
+            assert_eq!(actual.true_peak.to_bits(), expected.true_peak.to_bits());
+        }
+    }
+
+    #[test]
+    fn bounce_block_does_not_hang_on_a_non_finite_sample_rate() {
+        let mut meter = Meter::new(f64::NAN);
+        let samples = [0.1f32, -0.2].repeat(512);
+        meter.bounce_block(&samples, 2);
+        assert_eq!(meter.bounce_frames, 512);
+        assert!(meter.bounce_rows.is_empty());
     }
 
     #[test]

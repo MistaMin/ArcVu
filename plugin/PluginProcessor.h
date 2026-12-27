@@ -94,6 +94,7 @@ public:
     // Reads a saved state (versioned, or the bare 1.0.0 struct) into `out` when every value is plausible.
     static bool decodeState(const void* data, int size, ArcVuSetup& out);
     static bool plausibleSetup(const ArcVuSetup& s);
+    uint64_t version() const { return arcvu_version(meter); }
     int paint(ArcVuPaint* out, int cap) const;
     // Hands the editor-only state (open panel, label) to the meter. Call on the message thread before painting.
     void pushUi() { arcvu_set_ui(meter, setup.panel, setup.label); }
@@ -115,6 +116,8 @@ private:
     std::atomic<bool> lastBlockOffline { false };
     std::atomic<juce::uint32> lastBlockMs { 0 };
     std::atomic<juce::int64> bounceStartMs { 0 };
+    std::atomic<bool> paramsDirty { true };
+    std::atomic<int> lastBlockChannels { 0 };
     void timerCallback() override;
     ArcVuLoudSettings loud { 0, -14.0f, -1.0f, 0, 0, 10.0f };
     std::atomic<float> zoomValue { 0.0f };
@@ -173,6 +176,4 @@ private:
     juce::AudioParameterBool* bypassP = nullptr;
     juce::AudioParameterBool* tipsP = nullptr;
     juce::AudioParameterBool* topP = nullptr;
-    mutable juce::SpinLock levelLock;
-    ArcVuLevels cached[2] {};
 };

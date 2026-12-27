@@ -4,34 +4,51 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
+
+namespace {
+template <typename Parameter, typename Value>
+class DirtyParameter : public Parameter {
+public:
+    template <typename... Args>
+    DirtyParameter(std::atomic<bool>& dirty, Args&&... args)
+        : Parameter(std::forward<Args>(args)...), dirty(dirty) {}
+
+protected:
+    void valueChanged(Value) override { dirty.store(true, std::memory_order_release); }
+
+private:
+    std::atomic<bool>& dirty;
+};
+}
 
 ArcVuProcessor::ArcVuProcessor()
     : AudioProcessor(BusesProperties().withInput("Input", juce::AudioChannelSet::stereo(), true)
                                       .withOutput("Output", juce::AudioChannelSet::stereo(), true)) {
-    addParameter(referenceDb = new juce::AudioParameterChoice(
+    addParameter(referenceDb = new DirtyParameter<juce::AudioParameterChoice, int>(paramsDirty,
         juce::ParameterID { "reference", 1 }, "0 VU reference",
         juce::StringArray { "20", "18", "14" }, 1));
-    addParameter(peakModeParam = new juce::AudioParameterChoice(
+    addParameter(peakModeParam = new DirtyParameter<juce::AudioParameterChoice, int>(paramsDirty,
         juce::ParameterID { "peak", 1 }, "Peak",
         juce::StringArray { "Follow", "Auto", "Hold" }, 1));
     auto choice = [this](const char* id, const char* name, juce::StringArray items, int def) {
-        auto* p = new juce::AudioParameterChoice(juce::ParameterID { id, 1 }, name, items, def);
+        auto* p = new DirtyParameter<juce::AudioParameterChoice, int>(paramsDirty, juce::ParameterID { id, 1 }, name, items, def);
         addParameter(p);
         return p;
     };
     auto flag = [this](const char* id, const char* name, bool def) {
-        auto* p = new juce::AudioParameterBool(juce::ParameterID { id, 1 }, name, def);
+        auto* p = new DirtyParameter<juce::AudioParameterBool, bool>(paramsDirty, juce::ParameterID { id, 1 }, name, def);
         addParameter(p);
         return p;
     };
     auto flt = [this](const char* id, const char* name, float lo, float hi, float def) {
-        auto* p = new juce::AudioParameterFloat(juce::ParameterID { id, 1 }, name, lo, hi, def);
+        auto* p = new DirtyParameter<juce::AudioParameterFloat, float>(paramsDirty, juce::ParameterID { id, 1 }, name, lo, hi, def);
         addParameter(p);
         return p;
     };
     auto num = [this](const char* id, const char* name, int lo, int hi, int def) {
-        auto* p = new juce::AudioParameterInt(juce::ParameterID { id, 1 }, name, lo, hi, def);
+        auto* p = new DirtyParameter<juce::AudioParameterInt, int>(paramsDirty, juce::ParameterID { id, 1 }, name, lo, hi, def);
         addParameter(p);
         return p;
     };
@@ -136,6 +153,7 @@ ArcVuProcessor::~ArcVuProcessor() {
 
 void ArcVuProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
     finishBounce();
+    paramsDirty.store(true, std::memory_order_release);
     preparedRate = sampleRate;
     arcvu_set_sample_rate(meter, sampleRate);
     juce::ignoreUnused(samplesPerBlock);
@@ -166,32 +184,56 @@ void ArcVuProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBu
         lastBlockMs = juce::Time::getMillisecondCounter();
     }
 
-    // The audio thread reads only the parameters (they are atomic), never the editor's `setup`.
-    readParams(audioSetup);
-    arcvu_setup(meter, &audioSetup);
+    // The audio thread reads only the atomic parameters, never the editor's `setup`.
+    bool setupChanged = paramsDirty.exchange(false, std::memory_order_acquire);
+    if (setupChanged) readParams(audioSetup);
+    // apply_setup counts a NaN trim as changed in every block, and that moves the source of the trim link.
+    setupChanged = setupChanged || std::isnan(audioSetup.trim_r) || std::isnan(audioSetup.trim_s);
 
     const int channels = juce::jlimit(1, 2, buffer.getNumChannels());
     const int frames = buffer.getNumSamples();
-    auto* dest = interleaved.data();
-    for (int start = 0; start < frames; start += maxSliceFrames) {
-        const int count = juce::jmin(maxSliceFrames, frames - start);
-        for (int ch = 0; ch < channels; ++ch) {
-            const float* in = buffer.getReadPointer(ch) + start;
-            for (int i = 0; i < count; ++i) dest[i * channels + ch] = in[i];
+    lastBlockChannels.store(channels, std::memory_order_release);
+    if (frames == 0 && !setupChanged) return;
+
+    if (frames <= maxSliceFrames) {
+        auto* dest = interleaved.data();
+        if (channels == 2) {
+            const float* left = buffer.getReadPointer(0);
+            const float* right = buffer.getReadPointer(1);
+            for (int i = 0; i < frames; ++i) {
+                dest[2 * i] = left[i];
+                dest[2 * i + 1] = right[i];
+            }
+            arcvu_block(meter, setupChanged ? &audioSetup : nullptr, dest, frames, channels);
+            float* outLeft = buffer.getWritePointer(0);
+            float* outRight = buffer.getWritePointer(1);
+            for (int i = 0; i < frames; ++i) {
+                outLeft[i] = dest[2 * i];
+                outRight[i] = dest[2 * i + 1];
+            }
+        } else {
+            const float* in = buffer.getReadPointer(0);
+            float* out = buffer.getWritePointer(0);
+            for (int i = 0; i < frames; ++i) dest[i] = in[i];
+            arcvu_block(meter, setupChanged ? &audioSetup : nullptr, dest, frames, channels);
+            for (int i = 0; i < frames; ++i) out[i] = dest[i];
         }
-        arcvu_process(meter, dest, count, channels);
-        for (int ch = 0; ch < channels; ++ch) {
-            float* out = buffer.getWritePointer(ch) + start;
-            for (int i = 0; i < count; ++i) out[i] = dest[i * channels + ch];
+    } else {
+        if (setupChanged) arcvu_setup(meter, &audioSetup);
+        auto* dest = interleaved.data();
+        for (int start = 0; start < frames; start += maxSliceFrames) {
+            const int count = juce::jmin(maxSliceFrames, frames - start);
+            for (int ch = 0; ch < channels; ++ch) {
+                const float* in = buffer.getReadPointer(ch) + start;
+                for (int i = 0; i < count; ++i) dest[i * channels + ch] = in[i];
+            }
+            arcvu_process(meter, dest, count, channels);
+            for (int ch = 0; ch < channels; ++ch) {
+                float* out = buffer.getWritePointer(ch) + start;
+                for (int i = 0; i < count; ++i) out[i] = dest[i * channels + ch];
+            }
         }
     }
-
-    ArcVuLevels next[2] {};
-    arcvu_levels(meter, 0, &next[0]);
-    arcvu_levels(meter, channels > 1 ? 1 : 0, &next[1]);
-    const juce::SpinLock::ScopedLockType lock(levelLock);
-    cached[0] = next[0];
-    cached[1] = next[1];
 }
 
 int ArcVuProcessor::paint(ArcVuPaint* out, int cap) const {
@@ -200,8 +242,11 @@ int ArcVuProcessor::paint(ArcVuPaint* out, int cap) const {
 }
 
 ArcVuLevels ArcVuProcessor::levels(int channel) const {
-    const juce::SpinLock::ScopedLockType lock(levelLock);
-    return cached[juce::jlimit(0, 1, channel)];
+    ArcVuLevels out {};
+    const int channels = lastBlockChannels.load(std::memory_order_acquire);
+    if (channels == 0) return out;
+    arcvu_levels(meter, channels > 1 ? juce::jlimit(0, 1, channel) : 0, &out);
+    return out;
 }
 
 juce::AudioProcessorEditor* ArcVuProcessor::createEditor() { return new ArcVuEditor(*this); }
