@@ -1,5 +1,6 @@
 #include "PluginEditor.h"
 #include "arcvu.h"
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -214,7 +215,7 @@ void ArcVuEditor::timerCallback() {
     if (controls) for (auto& row : controls->rows)
         row->slider.setMouseDragSensitivity(juce::jmax(1, (int)(250.0f / juce::jmax(0.25f, arcvu.setup.drag_sens))));
     tooltip.setEnabled(arcvu.setup.tooltips != 0);
-    repaint();
+    if (refreshScene(false)) { askedForAll = true; repaint(); }
 }
 
 namespace {
@@ -226,24 +227,154 @@ juce::Rectangle<float> presetRow(int row, bool compact) {
 }
 }
 
-void ArcVuEditor::paint(juce::Graphics& g) {
-    float vw = 1100.0f, vh = 500.0f;
-    arcvu_view_size(arcvu.setup.face, &vw, &vh);
+bool ArcVuEditor::refreshScene(bool fromPaint) {
+    SceneState state;
+    state.version = arcvu.version();
+    state.width = getWidth();
+    state.height = getHeight();
+    state.face = arcvu.setup.face;
+    arcvu_view_size(arcvu.setup.face, &state.viewWidth, &state.viewHeight);
+    state.panel = arcvu.setup.panel;
+    state.controlPanel = controls ? controls->getComponentID().getIntValue() : 0;
+    state.skin = arcvu.skin();
+    state.theme = arcvu.theme();
+    if (state.panel == 8) {
+        state.presetCategory = arcvu.presetCategory();
+        state.dragMode = arcvu.dragMode();
+        state.slowMode = arcvu.slowMode();
+    }
+    std::memcpy(state.label, arcvu.setup.label, sizeof state.label);
+    const bool sameEditorState = hasPaintScene
+        && state.width == paintState.width && state.height == paintState.height
+        && state.face == paintState.face
+        && state.viewWidth == paintState.viewWidth && state.viewHeight == paintState.viewHeight
+        && state.panel == paintState.panel && state.controlPanel == paintState.controlPanel
+        && state.skin == paintState.skin && state.theme == paintState.theme
+        && std::memcmp(state.label, paintState.label, sizeof state.label) == 0
+        && (state.panel != 8 || (state.presetCategory == paintState.presetCategory
+            && state.dragMode == paintState.dragMode && state.slowMode == paintState.slowMode));
+    const bool needsBuild = !hasPaintScene || !sameEditorState || state.version != paintState.version;
+    bool repaintNeeded = !hasPaintScene || !sameEditorState || needsFullRepaint;
+    if (!needsBuild && !needsFullRepaint) return false;
+
+    if (needsBuild) {
+        const bool sameUi = hasPaintScene && state.panel == paintState.panel
+            && std::memcmp(state.label, paintState.label, sizeof state.label) == 0;
+        if (!sameUi) arcvu.pushUi();
+        state.version = arcvu.version();
+        const int nextCount = arcvu.paint(nextPaintCmds.data(), (int) nextPaintCmds.size());
+        const bool sameCommands = hasPaintScene && nextCount == paintCmdCount
+            && std::memcmp(paintCmds.data(), nextPaintCmds.data(), (size_t) nextCount * sizeof(ArcVuPaint)) == 0;
+        if (!sameCommands) {
+            if (nextCount > 0) std::memcpy(paintCmds.data(), nextPaintCmds.data(), (size_t) nextCount * sizeof(ArcVuPaint));
+            paintCmdCount = nextCount;
+        }
+        paintState = state;
+        hasPaintScene = true;
+        repaintNeeded = repaintNeeded || !sameCommands;
+    }
+
+    if (fromPaint) {
+        if (needsBuild) needsFullRepaint = true;
+    } else {
+        needsFullRepaint = false;
+    }
+    return repaintNeeded;
+}
+
+void ArcVuEditor::drawScene(juce::Graphics& g) {
+    const float vw = paintState.viewWidth, vh = paintState.viewHeight;
     g.addTransform(juce::AffineTransform::scale(getWidth() / vw, getHeight() / vh));
-    arcvu.pushUi();
-    const int n = arcvu.paint(paintCmds.data(), (int) paintCmds.size());
-    for (int i = 0; i < n; ++i) replay(g, paintCmds[(size_t) i]);
-    if (arcvu.setup.panel == 8) {
+    for (int i = 0; i < paintCmdCount; ++i) replay(g, paintCmds[(size_t) i]);
+    if (paintState.panel == 8) {
         // Live values for the rows the menu draws as labels only.
-        const bool compact = arcvu.setup.face == 2;
+        const bool compact = paintState.face == 2;
         g.setColour(juce::Colour(0xffb7b0a4));
         g.setFont(13.0f);
-        const char* category = arcvu.presetCategory() == 0 ? "Factory" : "User";
-        const char* drag = arcvu.dragMode() == 0 ? "Vertical" : "Horizontal";
+        const char* category = paintState.presetCategory == 0 ? "Factory" : "User";
+        const char* drag = paintState.dragMode == 0 ? "Vertical" : "Horizontal";
         g.drawText(category, presetRow(2, compact).withTrimmedRight(8), juce::Justification::centredRight, false);
         g.drawText(drag, presetRow(15, compact).withTrimmedRight(8), juce::Justification::centredRight, false);
-        g.drawText(arcvu.slowMode() ? "On" : "Off", presetRow(17, compact).withTrimmedRight(8), juce::Justification::centredRight, false);
+        g.drawText(paintState.slowMode ? "On" : "Off", presetRow(17, compact).withTrimmedRight(8), juce::Justification::centredRight, false);
     }
+}
+
+bool ArcVuEditor::isChildRepaint(juce::Rectangle<int> clip) {
+    // The deepest visible child under the clip's centre, then its ancestors up to this editor.
+    const auto centre = clip.getCentre();
+    juce::Component* deepest = this;
+    for (bool found = true; found;) {
+        found = false;
+        for (int i = deepest->getNumChildComponents(); --i >= 0 && !found;) {
+            auto* child = deepest->getChildComponent(i);
+            if (child->isVisible() && !child->getBounds().isEmpty() && getLocalArea(child, child->getLocalBounds()).contains(centre)) {
+                deepest = child;
+                found = true;
+            }
+        }
+    }
+    for (auto* c = deepest; c != this; c = c->getParentComponent()) {
+        const auto b = getLocalArea(c, c->getLocalBounds());
+        if (clip == b) return true;
+        if (b.contains(clip)) {
+            bool hasVisibleChild = false;
+            for (auto* child : c->getChildren())
+                if (child->isVisible() && !child->getBounds().isEmpty()) { hasVisibleChild = true; break; }
+            if (!hasVisibleChild) return true;
+        }
+    }
+    return false;
+}
+
+void ArcVuEditor::paint(juce::Graphics& g) {
+    refreshScene(true);
+    if (buildingOverlay) {
+        drawScene(g);
+        return;
+    }
+    if (std::exchange(askedForAll, false)) {
+        paintOverlay = false;
+        needsFullRepaint = false;
+        drawScene(g);
+        return;
+    }
+#if JUCE_MAC
+    const auto bounds = getLocalBounds();
+    const auto clip = g.getClipBounds();
+    if (!clip.contains(bounds) && !isChildRepaint(clip)) {
+        // A clipped redraw of a gradient or an antialiased shape can move pixels, so a partial
+        // paint copies the whole editor (children included) drawn without the clip.
+        const float scale = g.getInternalContext().getPhysicalPixelScaleFactor();
+        const int imageWidth = juce::jmax(1, juce::roundToInt((float) bounds.getWidth() * scale));
+        const int imageHeight = juce::jmax(1, juce::roundToInt((float) bounds.getHeight() * scale));
+        auto imageType = g.getInternalContext().getPreferredImageTypeForTemporaryImages();
+        paintImage = juce::Image(juce::Image::RGB, imageWidth, imageHeight, true, *imageType);
+        juce::Graphics imageGraphics(paintImage);
+        imageGraphics.getInternalContext().addTransform(juce::AffineTransform::scale(scale));
+        imageGraphics.reduceClipRegion(juce::RectangleList<int>(bounds));
+        buildingOverlay = true;
+        paintEntireComponent(imageGraphics, true);
+        buildingOverlay = false;
+        if (paintImage.getPixelAt(0, imageHeight - 1).getAlpha() == 255) {  // before the first audio block the scene can be smaller than the window: then paint directly, what is behind stays visible
+            paintOverlayScale = scale;
+            paintOverlay = true;
+            needsFullRepaint = true;
+            return;
+        }
+        paintImage = {};
+    }
+#endif
+    paintOverlay = false;
+    drawScene(g);
+    needsFullRepaint = true;
+}
+
+void ArcVuEditor::paintOverChildren(juce::Graphics& g) {
+    if (buildingOverlay || !paintOverlay) return;
+    paintOverlay = false;
+    g.setColour(juce::Colours::black.withAlpha(getAlpha()));
+    g.drawImageTransformed(paintImage, juce::AffineTransform::scale(1.0f / paintOverlayScale), false);
+    paintImage = {};
 }
 
 bool ArcVuEditor::runPresetRow(int row) {
@@ -383,7 +514,7 @@ void ArcVuEditor::mouseDown(const juce::MouseEvent& e) {
 
 // Clicks change state on mouse down; repaint on mouse up so the display follows them even when the transport is stopped.
 void ArcVuEditor::mouseUp(const juce::MouseEvent&) {
-    repaint();
+    if (refreshScene(false)) repaint();
 }
 
 void ArcVuEditor::mouseDrag(const juce::MouseEvent& e) {

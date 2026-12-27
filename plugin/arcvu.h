@@ -16,6 +16,7 @@ typedef struct ArcVuLevels {
 
 Meter* arcvu_create(double sample_rate);
 void arcvu_destroy(Meter* meter);
+uint64_t arcvu_version(const Meter* meter);
 void arcvu_set_sample_rate(Meter* meter, double sample_rate);
 void arcvu_set_reference_db(Meter* meter, float db);
 void arcvu_set_slow_mode(Meter* meter, int on);
@@ -78,6 +79,7 @@ void arcvu_reset_clip(Meter* meter);
 void arcvu_view_size(int face, float* w, float* h);
 int arcvu_overs(const Meter* meter);
 void arcvu_process(Meter* meter, const float* interleaved, int frames, int channels);
+void arcvu_block(Meter* meter, const ArcVuSetup* setup, float* interleaved, int frames, int channels);
 void arcvu_levels(const Meter* meter, int channel, ArcVuLevels* out);
 
 typedef struct ArcVuPaint {

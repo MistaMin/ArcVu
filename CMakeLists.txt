@@ -30,7 +30,7 @@ else()
     set(ARCVU_LIB ${CMAKE_BINARY_DIR}/libarcvu_dsp.a)
     set(ARCVU_CARGO_LIB libarcvu_dsp.a)
 endif()
-set(ARCVU_RUST_SOURCES ${CMAKE_SOURCE_DIR}/dsp/src/lib.rs ${CMAKE_SOURCE_DIR}/dsp/src/extra.rs ${CMAKE_SOURCE_DIR}/dsp/src/loudness.rs ${CMAKE_SOURCE_DIR}/dsp/src/loudness_panel.rs ${CMAKE_SOURCE_DIR}/dsp/Cargo.toml)
+set(ARCVU_RUST_SOURCES ${CMAKE_SOURCE_DIR}/dsp/src/lib.rs ${CMAKE_SOURCE_DIR}/dsp/src/extra.rs ${CMAKE_SOURCE_DIR}/dsp/src/loudness.rs ${CMAKE_SOURCE_DIR}/dsp/src/loudness_panel.rs ${CMAKE_SOURCE_DIR}/dsp/src/tools.rs ${CMAKE_SOURCE_DIR}/dsp/src/ballistics.rs ${CMAKE_SOURCE_DIR}/dsp/Cargo.toml)
 if(APPLE AND ARCVU_UNIVERSAL)
     add_custom_command(
         OUTPUT ${ARCVU_LIB}

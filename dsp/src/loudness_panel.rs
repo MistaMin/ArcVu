@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::loudness::FLOOR;
+use std::fmt::Write as _;
 
 pub const TARGETS: [f32; 4] = [-23.0, -18.0, -16.0, -14.0];
 pub const CEILINGS: [f32; 3] = [-1.0, -2.0, -3.0];
@@ -43,11 +44,11 @@ pub fn layout(face_w: f32, y0: f32) -> Layout {
     Layout { panel, cells, bar, buttons }
 }
 
-fn text_db(v: f32, relative_to: Option<f32>) -> String {
-    if v <= -100.0 { return "−−.−".into(); }
+fn text_db(out: &mut String, v: f32, relative_to: Option<f32>) {
+    if v <= -100.0 { out.push_str("−−.−"); return; }
     let v = v - relative_to.unwrap_or(0.0);
-    let s = format!("{:.1}", v.abs());
-    if v < -0.049 { format!("−{s}") } else if relative_to.is_some() && v > 0.049 { format!("+{s}") } else { s }
+    if v < -0.049 { out.push_str("−"); } else if relative_to.is_some() && v > 0.049 { out.push_str("+"); }
+    let _ = write!(out, "{:.1}", v.abs());
 }
 
 fn level_colour(v: f32, target: f32) -> Color {
@@ -66,72 +67,121 @@ pub fn paint_panel(scene: &mut Scene, meter: &Meter, face_w: f32, y0: f32) {
     let lay = layout(face_w, y0);
     let r = meter.loud.readings();
     let target = meter.loud_target;
+    let ceiling = meter.loud_ceiling;
     let relative = meter.loud_unit == 1;
     let unit = if relative { "LU" } else { "LUFS" };
+    let narrow_panel = narrow(face_w);
+    let mut target_text = String::new();
+    text_db(&mut target_text, target, None);
+    let mut ceiling_text = String::new();
+    text_db(&mut ceiling_text, ceiling, None);
     scene.fill_round(lay.panel, 8.0, Color(0xff0c1013), Color(0xff0c1013), true);
     scene.stroke_round(lay.panel, 8.0, Color(0xff465058), 1.5);
     scene.text(Point::new(lay.panel.x + 16.0, y0 + 26.0), "LOUDNESS", Color(0xffd2d8dc), 13.0, false);
     let (scale_lo, scale_hi) = scale_span(meter.loud_scale);
+    let scale_hi_i = scale_hi as i32;
+    let mut msg = String::new();
     // A paint text holds 47 bytes, so the header is split in two.
-    let info = format!("target {} LUFS   ceiling {} dBTP", text_db(target, None), text_db(meter.loud_ceiling, None));
-    scene.text(Point::new(lay.panel.x + 110.0, y0 + 26.0), info, Color(0xff7d878e), 11.0, false);
-    let legend = format!("bar: EBU +{}   fill M   white S   cyan I", scale_hi as i32);
-    if !narrow(face_w) { scene.text(Point::new(lay.panel.right() - 14.0 - legend.chars().count() as f32 * 5.6, y0 + 26.0), legend, Color(0xff6c777d), 10.5, false); }
-
-    let window = format!("SLIDING {} s", meter.loud_window.round() as i32);
-    let reference = if relative { Some(target) } else { None };
-    let items: [(String, String, Color); 6] = [
-        (format!("MOMENTARY {unit}"), text_db(r.momentary, reference), level_colour(r.momentary, target)),
-        (format!("SHORT-TERM 3 s {unit}"), text_db(r.short_term, reference), level_colour(r.short_term, target)),
-        (format!("{window} {unit}"), text_db(r.sliding, reference), level_colour(r.sliding, target)),
-        (format!("INTEGRATED {unit}"), text_db(r.integrated, reference), level_colour(r.integrated, target)),
-        (if r.range_stable == 1 { "LOUDNESS RANGE LU".into() } else { "RANGE LU (settling)".into() }, if r.integrated <= -100.0 { "−−.−".into() } else { format!("{:.1}", r.range) }, if r.range_stable == 1 { Color(0xffc8d0d4) } else { Color(0xff6c777d) }),
-        ("TRUE PEAK dBTP".into(), text_db(r.true_peak, None), peak_colour(r.true_peak, meter.loud_ceiling)),
-    ];
-    let size = if narrow(face_w) { 26.0 } else { 34.0 };
-    for (cell, (label, value, colour)) in lay.cells.iter().zip(items.iter()) {
-        scene.text(Point::new(cell.x, cell.y + 12.0), label.as_str(), Color(0xff7d878e), 10.5, false);
-        scene.text(Point::new(cell.x, cell.y + 12.0 + size * 0.95), value.as_str(), *colour, size, false);
+    msg.push_str("target ");
+    msg.push_str(target_text.as_str());
+    msg.push_str(" LUFS   ceiling ");
+    msg.push_str(ceiling_text.as_str());
+    msg.push_str(" dBTP");
+    scene.text(Point::new(lay.panel.x + 110.0, y0 + 26.0), msg.as_str(), Color(0xff7d878e), 11.0, false);
+    if !narrow_panel {
+        msg.clear();
+        msg.push_str("bar: EBU +");
+        let _ = write!(&mut msg, "{}", scale_hi_i);
+        msg.push_str("   fill M   white S   cyan I");
+        scene.text(Point::new(lay.panel.right() - 14.0 - msg.as_str().len() as f32 * 5.6, y0 + 26.0), msg.as_str(), Color(0xff6c777d), 10.5, false);
     }
+
+    let window_s = meter.loud_window.round() as i32;
+    let reference = if relative { Some(target) } else { None };
+    let size = if narrow_panel { 26.0 } else { 34.0 };
+    let value_dy = size * 0.95;
+    let cell_draw = |scene: &mut Scene, i: usize, label: &str, value: &str, colour: Color| {
+        let cell = lay.cells[i];
+        scene.text(Point::new(cell.x, cell.y + 12.0), label, Color(0xff7d878e), 10.5, false);
+        scene.text(Point::new(cell.x, cell.y + 12.0 + value_dy), value, colour, size, false);
+    };
+    let mut val = String::new();
+    text_db(&mut val, r.momentary, reference);
+    cell_draw(scene, 0, if relative { "MOMENTARY LU" } else { "MOMENTARY LUFS" }, val.as_str(), level_colour(r.momentary, target));
+    val.clear();
+    text_db(&mut val, r.short_term, reference);
+    cell_draw(scene, 1, if relative { "SHORT-TERM 3 s LU" } else { "SHORT-TERM 3 s LUFS" }, val.as_str(), level_colour(r.short_term, target));
+    msg.clear();
+    msg.push_str("SLIDING ");
+    let _ = write!(&mut msg, "{}", window_s);
+    msg.push_str(" s ");
+    msg.push_str(unit);
+    val.clear();
+    text_db(&mut val, r.sliding, reference);
+    cell_draw(scene, 2, msg.as_str(), val.as_str(), level_colour(r.sliding, target));
+    val.clear();
+    text_db(&mut val, r.integrated, reference);
+    cell_draw(scene, 3, if relative { "INTEGRATED LU" } else { "INTEGRATED LUFS" }, val.as_str(), level_colour(r.integrated, target));
+    val.clear();
+    if r.integrated <= -100.0 { val.push_str("−−.−"); } else { let _ = write!(&mut val, "{:.1}", r.range); }
+    cell_draw(scene, 4, if r.range_stable == 1 { "LOUDNESS RANGE LU" } else { "RANGE LU (settling)" }, val.as_str(), if r.range_stable == 1 { Color(0xffc8d0d4) } else { Color(0xff6c777d) });
+    val.clear();
+    text_db(&mut val, r.true_peak, None);
+    cell_draw(scene, 5, "TRUE PEAK dBTP", val.as_str(), peak_colour(r.true_peak, ceiling));
 
     // The bar: relative to the target on the chosen EBU scale. Fill = momentary, white tick = short-term, cyan tick = integrated.
     let bar = lay.bar;
-    let x_of = |lu: f32| bar.x + ((lu - scale_lo) / (scale_hi - scale_lo)).clamp(0.0, 1.0) * bar.w;
+    let span = scale_hi - scale_lo;
+    let x_of = |lu: f32| bar.x + ((lu - scale_lo) / span).clamp(0.0, 1.0) * bar.w;
     scene.fill_rect(bar, Color(0xff14181b), Color(0xff14181b), true);
     scene.stroke_round(bar, 2.0, Color(0xff3c454b), 1.0);
+    let x0 = x_of(0.0);
     let mom = r.momentary - target;
     if r.momentary > -100.0 {
-        let split = x_of(0.0).min(x_of(mom));
+        let x_mom = x_of(mom);
+        let split = x0.min(x_mom);
         scene.fill_rect(Rect::new(bar.x + 1.0, bar.y + 2.0, (split - bar.x - 1.0).max(0.0), bar.h - 4.0), Color(0xff3cc864), Color(0xff2a9a4a), true);
         if mom > 0.0 {
-            let end = x_of(mom.min(scale_hi));
+            let end = x_mom;
             let amber = x_of(1.0).min(end);
-            scene.fill_rect(Rect::new(x_of(0.0), bar.y + 2.0, amber - x_of(0.0), bar.h - 4.0), Color(0xfff0c83c), Color(0xffc09a20), true);
+            scene.fill_rect(Rect::new(x0, bar.y + 2.0, amber - x0, bar.h - 4.0), Color(0xfff0c83c), Color(0xffc09a20), true);
             if end > amber { scene.fill_rect(Rect::new(amber, bar.y + 2.0, end - amber, bar.h - 4.0), Color(0xfffa4a3c), Color(0xffc03028), true); }
         }
     }
     let step = if meter.loud_scale == 1 { 6.0 } else { 3.0 };
     let mut lu = (scale_lo / step).ceil() * step;
+    let bar_bottom = bar.bottom();
     while lu <= scale_hi + 0.01 {
         let x = x_of(lu);
-        scene.fill_rect(Rect::new(x - 0.5, bar.bottom(), 1.0, 5.0), Color(0xff7d878e), Color(0xff7d878e), true);
-        let t = if lu.abs() < 0.01 { "0".to_string() } else { format!("{:+}", lu as i32) };
-        scene.text(Point::new(x, bar.bottom() + 16.0), t, Color(0xff7d878e), 10.0, true);
+        scene.fill_rect(Rect::new(x - 0.5, bar_bottom, 1.0, 5.0), Color(0xff7d878e), Color(0xff7d878e), true);
+        msg.clear();
+        if lu.abs() < 0.01 { msg.push_str("0"); } else { let _ = write!(&mut msg, "{:+}", lu as i32); }
+        scene.text(Point::new(x, bar_bottom + 16.0), msg.as_str(), Color(0xff7d878e), 10.0, true);
         lu += step;
     }
     if r.short_term > -100.0 { scene.fill_rect(Rect::new(x_of(r.short_term - target) - 1.0, bar.y - 3.0, 2.0, bar.h + 6.0), Color(0xffffffff), Color(0xffffffff), true); }
     if r.integrated > -100.0 { scene.fill_rect(Rect::new(x_of(r.integrated - target) - 1.0, bar.y - 3.0, 2.0, bar.h + 6.0), Color(0xff4cd2ff), Color(0xff4cd2ff), true); }
-    scene.fill_rect(Rect::new(x_of(0.0) - 1.5, bar.y - 5.0, 3.0, bar.h + 10.0), Color(0xfff2f6f3), Color(0xfff2f6f3), true);
+    scene.fill_rect(Rect::new(x0 - 1.5, bar.y - 5.0, 3.0, bar.h + 10.0), Color(0xfff2f6f3), Color(0xfff2f6f3), true);
 
-    let captions = [
-        ("Reset I / LRA".to_string(), false),
-        (format!("Target {}", text_db(target, None)), true),
-        (format!("Ceiling {}", text_db(meter.loud_ceiling, None)), true),
-        (format!("Window {} s", meter.loud_window.round() as i32), true),
-        (format!("EBU +{}", scale_hi as i32), true),
-        (if relative { "LU".to_string() } else { "LUFS".to_string() }, relative),
-    ];
-    for (rect, (caption, on)) in lay.buttons.iter().zip(captions.iter()) { value_chip(scene, *rect, caption, *on); }
+    value_chip(scene, lay.buttons[0], "Reset I / LRA", false);
+    let mut cap = String::new();
+    cap.push_str("Target ");
+    cap.push_str(target_text.as_str());
+    value_chip(scene, lay.buttons[1], cap.as_str(), true);
+    cap.clear();
+    cap.push_str("Ceiling ");
+    cap.push_str(ceiling_text.as_str());
+    value_chip(scene, lay.buttons[2], cap.as_str(), true);
+    cap.clear();
+    cap.push_str("Window ");
+    let _ = write!(&mut cap, "{}", window_s);
+    cap.push_str(" s");
+    value_chip(scene, lay.buttons[3], cap.as_str(), true);
+    cap.clear();
+    cap.push_str("EBU +");
+    let _ = write!(&mut cap, "{}", scale_hi_i);
+    value_chip(scene, lay.buttons[4], cap.as_str(), true);
+    value_chip(scene, lay.buttons[5], unit, relative);
 }
 
 /// 0 = not on the panel, 1 = reset (done here), 2 = a setting changed.
